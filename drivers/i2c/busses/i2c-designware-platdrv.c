@@ -8,6 +8,7 @@
  * Copyright (C) 2007 MontaVista Software Inc.
  * Copyright (C) 2009 Provigent Ltd.
  */
+#include <linux/acpi.h>
 #include <linux/clk-provider.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -31,6 +32,37 @@
 #include <linux/units.h>
 
 #include "i2c-designware-core.h"
+
+static bool framework_touchpad_polling = true;
+module_param(framework_touchpad_polling, bool, 0444);
+MODULE_PARM_DESC(framework_touchpad_polling,
+		 "Poll the Framework Ryzen AI 300 PixArt touchpad controller");
+
+#ifdef CONFIG_ACPI
+static int dw_i2c_match_framework_touchpad(struct acpi_device *adev, void *data)
+{
+	return adev->status.present &&
+	       !strcmp(acpi_dev_name(adev), "PIXA3854:00");
+}
+#endif
+
+static bool dw_i2c_framework_touchpad(struct device *device)
+{
+#ifdef CONFIG_ACPI
+	struct acpi_device *adev = ACPI_COMPANION(device);
+
+	if (!framework_touchpad_polling || !adev ||
+	    !dmi_match(DMI_SYS_VENDOR, "Framework") ||
+	    !dmi_match(DMI_PRODUCT_NAME, "Laptop 13 (AMD Ryzen AI 300 Series)") ||
+	    strcmp(acpi_dev_name(adev), "AMDI0010:03"))
+		return false;
+
+	/* This controller's PIXA3854:00 is the 093a:1343 touchpad. */
+	return acpi_dev_for_each_child(adev, dw_i2c_match_framework_touchpad, NULL) > 0;
+#else
+	return false;
+#endif
+}
 
 static u32 i2c_dw_get_clk_rate_khz(struct dw_i2c_dev *dev)
 {
@@ -173,6 +205,10 @@ static int dw_i2c_plat_probe(struct platform_device *pdev)
 		return dev_err_probe(device, ret, "failed to probe lock support\n");
 
 	i2c_dw_configure(dev);
+
+	/* Keep IRQ handling on every other controller, including other AMD buses. */
+	if (dev->mode == DW_IC_MASTER && dw_i2c_framework_touchpad(device))
+		dev->flags |= ACCESS_POLLING;
 
 	/* Optional interface clock */
 	dev->pclk = devm_clk_get_optional(device, "pclk");
