@@ -4831,6 +4831,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	int reserve_flags;
 	bool compact_first = false;
 	bool can_retry_reserves;
+	pg_data_t *wait_node = NULL;
 	unsigned long alloc_start_time = jiffies;
 
 	/*
@@ -4918,8 +4919,13 @@ restart:
 
 retry:
 	/* Ensure kswapd doesn't accidentally go to sleep as long as we loop */
-	if (alloc_flags & ALLOC_KSWAPD)
+	if (alloc_flags & ALLOC_KSWAPD) {
+		if (!wait_node) {
+			wait_node = ac->preferred_zoneref->zone->zone_pgdat;
+			atomic_inc(&wait_node->kswapd_waiters);
+		}
 		wake_all_kswapds(order, gfp_mask, ac);
+	}
 
 	/*
 	 * The adjusted alloc_flags might result in immediate success, so try
@@ -5159,6 +5165,8 @@ got_pg:
 		page = NULL;
 		goto restart;
 	}
+	if (wait_node)
+		atomic_dec(&wait_node->kswapd_waiters);
 	return page;
 }
 
