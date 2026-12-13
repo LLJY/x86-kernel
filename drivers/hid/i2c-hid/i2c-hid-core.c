@@ -72,6 +72,10 @@
 
 #define i2c_hid_dbg(ihid, ...) dev_dbg(&(ihid)->client->dev, __VA_ARGS__)
 
+static bool variable_reads = true;
+module_param(variable_reads, bool, 0644);
+MODULE_PARM_DESC(variable_reads, "Use variable-length input reads on supporting adapters");
+
 struct i2c_hid_desc {
 	__le16 wHIDDescLength;
 	__le16 bcdVersion;
@@ -530,13 +534,20 @@ static int i2c_hid_finish_hwreset(struct i2c_hid *ihid)
 static void i2c_hid_get_input(struct i2c_hid *ihid)
 {
 	u16 size = le16_to_cpu(ihid->hdesc.wMaxInputLength);
+	u16 flags = I2C_M_RD;
 	u16 ret_size;
 	int ret;
 
 	if (size > ihid->bufsize)
 		size = ihid->bufsize;
 
-	ret = i2c_master_recv(ihid->client, ihid->inbuf, size);
+	/* Bad-size quirks require the full buffer, even with a short header. */
+	if (READ_ONCE(variable_reads) && size > 2 && size <= U8_MAX &&
+	    !(ihid->quirks & I2C_HID_QUIRK_BAD_INPUT_SIZE) &&
+	    i2c_check_quirks(ihid->client->adapter, I2C_AQ_RECV_LEN_TOTAL))
+		flags |= I2C_M_RECV_LEN;
+
+	ret = i2c_transfer_buffer_flags(ihid->client, ihid->inbuf, size, flags);
 	if (ret != size) {
 		if (ret < 0)
 			return;
