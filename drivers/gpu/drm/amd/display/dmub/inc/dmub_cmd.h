@@ -39,6 +39,8 @@
 #include <linux/types.h>
 #include <linux/string.h>
 #include <linux/delay.h>
+#include <linux/preempt.h>
+#include <linux/rcupdate.h>
 
 #include "atomfirmware.h"
 

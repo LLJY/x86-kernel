@@ -1157,14 +1157,18 @@ enum dmub_status dmub_srv_wait_for_pending(struct dmub_srv *dmub,
 enum dmub_status dmub_srv_wait_for_idle(struct dmub_srv *dmub,
 					uint32_t timeout_us)
 {
+	/* RT spinlocks do not disable preemption, so keep their busy-wait path. */
+	const bool can_sleep = IS_ENABLED(CONFIG_PREEMPT_COUNT) &&
+		!IS_ENABLED(CONFIG_PREEMPT_RT) && preemptible() && !rcu_preempt_depth();
 	enum dmub_status status;
 	uint32_t i;
-	const uint32_t polling_interval_us = 1;
 
 	if (!dmub->hw_init)
 		return DMUB_STATUS_INVALID;
 
-	for (i = 0; i < timeout_us; i += polling_interval_us) {
+	for (i = 0; i < timeout_us;) {
+		uint32_t delay_us;
+
 		status = dmub_srv_update_inbox_status(dmub);
 
 		if (status != DMUB_STATUS_OK)
@@ -1174,7 +1178,16 @@ enum dmub_status dmub_srv_wait_for_idle(struct dmub_srv *dmub,
 		if (dmub_rb_empty(&dmub->inbox1.rb) && !dmub->reg_inbox0.is_pending)
 			return DMUB_STATUS_OK;
 
-		udelay(polling_interval_us);
+		/* Back off after short commands without exceeding the delay budget. */
+		delay_us = i < 3 ? 1 : i < 100 ? 10 : 100;
+		if (delay_us > timeout_us - i)
+			delay_us = timeout_us - i;
+
+		if (can_sleep && delay_us > 1)
+			usleep_range(delay_us - delay_us / 10, delay_us);
+		else
+			udelay(delay_us);
+		i += delay_us;
 	}
 
 	return DMUB_STATUS_TIMEOUT;
