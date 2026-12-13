@@ -263,6 +263,18 @@ config MZEN5
 	  Enables -march=znver5 for C and the znver5 target CPU for Rust.
 	  The build machine does not need to have a Zen 5 processor.
 
+config MHX370
+	bool "AMD Ryzen AI 9 HX 370"
+	depends on X86_64 && CC_IS_CLANG && CC_HAS_ZNVER5
+	depends on !RUST || RUSTC_HAS_ZNVER5
+	help
+	  Use the checked-in Ryzen AI 9 HX 370 compiler profile for C and
+	  Rust. This profile is independent of the build machine's CPU.
+	  Unsupported profile flags cause a build error, not a fallback.
+
+	  To regenerate the profile, run scripts/export-x86-cpu-profile on
+	  an HX 370 and save its output as arch/x86/cpu-profiles/hx370.mk.
+
 endchoice
 
 config X86_64_VERSION

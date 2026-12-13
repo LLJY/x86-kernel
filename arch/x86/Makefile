@@ -74,9 +74,11 @@ export BITS
 #
 #    https://gcc.gnu.org/bugzilla/show_bug.cgi?id=53383
 #
-KBUILD_CFLAGS += -mno-sse -mno-mmx -mno-sse2 -mno-3dnow -mno-avx -mno-sse4a
+x86_no_simd_cflags := -mno-sse -mno-mmx -mno-sse2 -mno-3dnow -mno-avx -mno-sse4a
+x86_no_simd_rustflags := -Ctarget-feature=-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2
+KBUILD_CFLAGS += $(x86_no_simd_cflags)
 KBUILD_RUSTFLAGS += --target=$(objtree)/scripts/target.json
-KBUILD_RUSTFLAGS += -Ctarget-feature=-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2
+KBUILD_RUSTFLAGS += $(x86_no_simd_rustflags)
 
 # The target.json file is not available when invoking rustc-option, so use the
 # built-in target when checking whether flags are supported instead.
@@ -178,6 +180,24 @@ endif
 ifdef CONFIG_MZEN5
         KBUILD_CFLAGS += -march=znver5
         KBUILD_RUSTFLAGS += -Ctarget-cpu=znver5
+endif
+
+ifdef CONFIG_MHX370
+        include $(srctree)/arch/x86/cpu-profiles/hx370.mk
+        ifdef need-compiler
+                ifneq ($(call cc-option-yn,$(X86_CPU_PROFILE_CFLAGS)),y)
+                        $(error The C compiler does not support the HX 370 CPU profile)
+                endif
+                ifdef CONFIG_RUST
+                        ifneq ($(call rustc-option-yn,$(X86_CPU_PROFILE_RUSTFLAGS) -Dwarnings),y)
+                                $(error The Rust compiler does not support the HX 370 CPU profile)
+                        endif
+                endif
+        endif
+        # Profile feature overrides must not re-enable kernel FP/SIMD use.
+        KBUILD_CFLAGS += $(X86_CPU_PROFILE_CFLAGS) $(x86_no_simd_cflags)
+        KBUILD_CFLAGS += -mno-80387 -mno-fp-ret-in-387
+        KBUILD_RUSTFLAGS += $(X86_CPU_PROFILE_RUSTFLAGS) $(x86_no_simd_rustflags)
 endif
 
 ifdef CONFIG_GENERIC_CPU
