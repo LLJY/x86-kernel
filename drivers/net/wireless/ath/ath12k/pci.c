@@ -1751,22 +1751,31 @@ err_free_core:
 	return ret;
 }
 
+static void ath12k_pci_quiesce(struct ath12k_base *ab)
+{
+	/* The resume worker needs QMI events until it finishes or times out. */
+	flush_work(&ab->resume_work);
+	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
+	disable_work_sync(&ab->reset_work);
+	disable_work_sync(&ab->restart_work);
+}
+
 static void ath12k_pci_remove(struct pci_dev *pdev)
 {
 	struct ath12k_base *ab = pci_get_drvdata(pdev);
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
+	ath12k_pci_quiesce(ab);
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
 
-	if (test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags)) {
+	cancel_work_sync(&ab->dump_work);
+	/* A failed warm restart can still have a registered wiphy. */
+	if (test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags) &&
+	    !test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags)) {
 		ath12k_pci_power_down(ab, false);
 		goto qmi_fail;
 	}
 
-	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
-
-	cancel_work_sync(&ab->reset_work);
-	cancel_work_sync(&ab->dump_work);
 	ath12k_core_hw_group_cleanup(ab->ag);
 
 qmi_fail:
@@ -1812,8 +1821,24 @@ static void ath12k_pci_shutdown(struct pci_dev *pdev)
 	struct ath12k_base *ab = pci_get_drvdata(pdev);
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
+	ath12k_pci_quiesce(ab);
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
 	ath12k_pci_hw_group_power_down(ab->ag);
+}
+
+static int ath12k_pci_pm_prepare(struct device *dev)
+{
+	struct ath12k_base *ab = dev_get_drvdata(dev);
+
+	/* A rapid second suspend must not race MHI or QMI. Don't wait for
+	 * firmware here: the PM core holds the device lock during prepare.
+	 */
+	if (test_bit_acquire(ATH12K_FLAG_RESUME_PENDING, &ab->dev_flags)) {
+		ath12k_warn(ab, "firmware resume unfinished, refusing suspend\n");
+		return -EBUSY;
+	}
+
+	return 0;
 }
 
 static __maybe_unused int ath12k_pci_pm_suspend(struct device *dev)
@@ -1865,6 +1890,7 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
 }
 
 static const struct dev_pm_ops __maybe_unused ath12k_pci_pm_ops = {
+	.prepare = ath12k_pci_pm_prepare,
 	SET_SYSTEM_SLEEP_PM_OPS(ath12k_pci_pm_suspend,
 				ath12k_pci_pm_resume)
 	SET_LATE_SYSTEM_SLEEP_PM_OPS(ath12k_pci_pm_suspend_late,

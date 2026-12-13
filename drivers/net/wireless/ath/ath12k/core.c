@@ -11,6 +11,8 @@
 #include <linux/firmware.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
+#include <linux/soc/qcom/qrtr-mhi.h>
+#include <linux/suspend.h>
 #include "ahb.h"
 #include "core.h"
 #include "dp_tx.h"
@@ -24,6 +26,10 @@
 #include "dp_cmn.h"
 #include "peer.h"
 #include "qmi.h"
+
+static bool defer_resume;
+module_param(defer_resume, bool, 0644);
+MODULE_PARM_DESC(defer_resume, "Restore idle WCN7850 firmware outside s2idle resume barriers");
 
 unsigned int ath12k_debug_mask;
 module_param_named(debug_mask, ath12k_debug_mask, uint, 0644);
@@ -143,6 +149,10 @@ static int ath12k_core_continue_suspend_resume(struct ath12k_base *ab)
 	if (!ab->hw_params->supports_suspend)
 		return -EOPNOTSUPP;
 
+	/* Failed deferred restarts have already shut the transport down. */
+	if (test_bit(ATH12K_FLAG_RESUME_BLOCKED, &ab->dev_flags))
+		return 0;
+
 	/* so far single_pdev_only chips have supports_suspend as true
 	 * so pass 0 as a dummy pdev_id here.
 	 */
@@ -215,6 +225,78 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 }
 EXPORT_SYMBOL(ath12k_core_suspend_late);
 
+/* Only defer a cold restart. An open interface needs synchronous mac80211
+ * reconfiguration, and WoWLAN keeps the device running across suspend.
+ */
+static bool ath12k_can_defer_resume(struct ath12k_base *ab)
+{
+	struct wireless_dev *wdev;
+	struct wiphy *wiphy;
+
+	if (!READ_ONCE(defer_resume) || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    ab->hw_rev != ATH12K_HW_WCN7850_HW20 || ab->num_radios != 1 ||
+	    ab->ag->num_devices != 1 || device_may_wakeup(ab->dev) ||
+	    !IS_REACHABLE(CONFIG_RFKILL) || ab->is_reset ||
+	    !test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) ||
+	    !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags) ||
+	    test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+		return false;
+
+	wiphy = ath12k_ar_to_hw(ab->pdevs[0].ar)->wiphy;
+	guard(rcu)();
+	list_for_each_entry_rcu(wdev, &wiphy->wdev_list, list)
+		if (wdev_running(wdev))
+			return false;
+
+	return true;
+}
+
+static void ath12k_resume_work(struct work_struct *work)
+{
+	struct ath12k_base *ab = container_of(work, struct ath12k_base, resume_work);
+	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+	struct wiphy *wiphy = ath12k_ar_to_hw(ab->pdevs[0].ar)->wiphy;
+	int ret;
+
+	/* Run on the same ordered queue as reset_work. Only the separate
+	 * restart_work queue can publish success, after IPCR is back up.
+	 */
+	ret = ath12k_hif_power_up(ab);
+	if (ret)
+		goto fail;
+
+	ret = qrtr_mhi_complete_resume(ab_pci->mhi_ctrl);
+	if (ret)
+		goto fail;
+
+	if (!wait_for_completion_timeout(&ab->restart_completed, ATH12K_RESET_TIMEOUT_HZ)) {
+		ret = -ETIMEDOUT;
+		goto fail;
+	}
+	ret = ab->resume_result;
+	if (ret)
+		goto fail;
+
+	clear_bit(ATH12K_FLAG_RESUME_BLOCKED, &ab->dev_flags);
+	wiphy_rfkill_set_hw_state_reason(wiphy, false, RFKILL_HARD_BLOCK_NOT_OWNER);
+	ath12k_info(ab, "deferred resume: firmware ready\n");
+	goto done;
+
+fail:
+	/* Stop late QMI and reset work before powering down. The radio
+	 * stays unavailable, but a dead radio must not veto system sleep.
+	 */
+	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
+	flush_work(&ab->qmi.event_work);
+	disable_work(&ab->reset_work);
+	disable_work_sync(&ab->restart_work);
+	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	ath12k_hif_power_down(ab, false);
+	ath12k_err(ab, "deferred resume failed: %d; radio offline until reboot\n", ret);
+done:
+	clear_bit_unlock(ATH12K_FLAG_RESUME_PENDING, &ab->dev_flags);
+}
+
 int ath12k_core_resume_early(struct ath12k_base *ab)
 {
 	int ret;
@@ -224,6 +306,18 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 		return ret;
 
 	reinit_completion(&ab->restart_completed);
+	if (ab->hif.bus == ATH12K_BUS_PCI && ath12k_can_defer_resume(ab) &&
+	    !qrtr_mhi_defer_resume(ath12k_pci_priv(ab)->mhi_ctrl)) {
+		struct wiphy *wiphy = ath12k_ar_to_hw(ab->pdevs[0].ar)->wiphy;
+
+		/* Keep the physical switch state independent. */
+		ath12k_info(ab, "deferring WCN7850 firmware resume\n");
+		set_bit(ATH12K_FLAG_RESUME_PENDING, &ab->dev_flags);
+		set_bit(ATH12K_FLAG_RESUME_BLOCKED, &ab->dev_flags);
+		wiphy_rfkill_set_hw_state_reason(wiphy, true, RFKILL_HARD_BLOCK_NOT_OWNER);
+		return 0;
+	}
+
 	ret = ath12k_hif_power_up(ab);
 	if (ret)
 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
@@ -236,6 +330,12 @@ int ath12k_core_resume(struct ath12k_base *ab)
 {
 	long time_left;
 	int ret;
+
+	/* All early callbacks, including the IPCR child's, have finished. */
+	if (test_bit(ATH12K_FLAG_RESUME_PENDING, &ab->dev_flags)) {
+		queue_work(ab->workqueue_aux, &ab->resume_work);
+		return 0;
+	}
 
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
@@ -1751,6 +1851,10 @@ static void ath12k_core_restart(struct work_struct *work)
 
 	ret = ath12k_core_reconfigure_on_crash(ab);
 	if (ret) {
+		if (test_bit(ATH12K_FLAG_RESUME_PENDING, &ab->dev_flags)) {
+			ab->resume_result = ret;
+			complete(&ab->restart_completed);
+		}
 		ath12k_err(ab, "failed to reconfigure driver on crash recovery\n");
 		return;
 	}
@@ -1780,6 +1884,7 @@ static void ath12k_core_restart(struct work_struct *work)
 	}
 
 exit_restart:
+	ab->resume_result = 0;
 	complete(&ab->restart_completed);
 }
 
@@ -2397,6 +2502,7 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
 	init_waitqueue_head(&ab->peer_mapping_wq);
 	init_waitqueue_head(&ab->wmi_ab.tx_credits_wq);
 	INIT_WORK(&ab->restart_work, ath12k_core_restart);
+	INIT_WORK(&ab->resume_work, ath12k_resume_work);
 	INIT_WORK(&ab->reset_work, ath12k_core_reset);
 	INIT_WORK(&ab->rfkill_work, ath12k_rfkill_work);
 	INIT_WORK(&ab->dump_work, ath12k_coredump_upload);

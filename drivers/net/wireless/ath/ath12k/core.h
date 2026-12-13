@@ -288,6 +288,8 @@ enum ath12k_dev_flags {
 	ATH12K_FLAG_FTM_SEGMENTED,
 	ATH12K_FLAG_FIXED_MEM_REGION,
 	ATH12K_FLAG_MULTI_MSI_VECTORS,
+	ATH12K_FLAG_RESUME_BLOCKED,
+	ATH12K_FLAG_RESUME_PENDING,
 };
 
 struct ath12k_tx_conf {
@@ -1141,6 +1143,8 @@ struct ath12k_base {
 	} fw;
 
 	struct completion restart_completed;
+	struct work_struct resume_work;
+	int resume_result;
 
 #ifdef CONFIG_ACPI
 

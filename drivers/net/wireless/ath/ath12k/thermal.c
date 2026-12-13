@@ -125,6 +125,9 @@ ath12k_thermal_set_cur_throttle_state(struct thermal_cooling_device *cdev,
 	if (throttle_state > ATH12K_THERMAL_THROTTLE_MAX)
 		return -EINVAL;
 
+	if (test_bit(ATH12K_FLAG_RESUME_BLOCKED, &ar->ab->dev_flags))
+		return -EAGAIN;
+
 	scoped_guard(mutex, &ar->thermal.lock) {
 		if (ar->thermal.throttle_state == throttle_state)
 			return 0;
@@ -257,7 +260,7 @@ static void ath12k_thermal_cleanup_radio(struct ath12k_base *ab, int i)
 	struct ath12k *ar;
 
 	ar = ab->pdevs[i].ar;
-	if (!ar)
+	if (!ar || !ar->thermal.hwmon_dev)
 		return;
 
 	hwmon_device_unregister(ar->thermal.hwmon_dev);

@@ -10106,6 +10106,9 @@ int ath12k_mac_op_start(struct ieee80211_hw *hw)
 
 	lockdep_assert_wiphy(hw->wiphy);
 
+	if (test_bit(ATH12K_FLAG_RESUME_BLOCKED, &ath12k_ah_to_ar(ah, 0)->ab->dev_flags))
+		return -ERFKILL;
+
 	ath12k_drain_tx(ah);
 
 	guard(mutex)(&ah->hw_mutex);
