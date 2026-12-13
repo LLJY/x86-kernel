@@ -495,19 +495,17 @@ i2c_dw_xfer_msg(struct dw_i2c_dev *dev)
 	__i2c_dw_write_intr_mask(dev, intr_mask);
 }
 
-static u8
-i2c_dw_recv_len(struct dw_i2c_dev *dev, u8 len)
+static u32
+i2c_dw_recv_len(struct dw_i2c_dev *dev, u32 len, bool total)
 {
 	struct i2c_msg *msgs = dev->msgs;
 	u32 flags = msgs[dev->msg_read_idx].flags;
 	unsigned int intr_mask;
 
-	/*
-	 * Adjust the buffer length and mask the flag
-	 * after receiving the first byte.
-	 */
-	len += (flags & I2C_CLIENT_PEC) ? 2 : 1;
-	dev->tx_buf_len = len - min(len, dev->rx_outstanding);
+	/* SMBus lengths exclude the length byte and optional PEC byte. */
+	if (!total)
+		len += (flags & I2C_CLIENT_PEC) ? 2 : 1;
+	dev->tx_buf_len = len - min_t(u32, len, dev->rx_outstanding);
 	msgs[dev->msg_read_idx].len = len;
 	msgs[dev->msg_read_idx].flags &= ~I2C_M_RECV_LEN;
 
@@ -552,19 +550,23 @@ i2c_dw_read(struct dw_i2c_dev *dev)
 			tmp &= DW_IC_DATA_CMD_DAT;
 			/* Ensure length byte is a valid value */
 			if (flags & I2C_M_RECV_LEN) {
-				/*
-				 * if IC_EMPTYFIFO_HOLD_MASTER_EN is set, which cannot be
-				 * detected from the registers, the controller can be
-				 * disabled if the STOP bit is set. But it is only set
-				 * after receiving block data response length in
-				 * I2C_FUNC_SMBUS_BLOCK_DATA case. That needs to read
-				 * another byte with STOP bit set when the block data
-				 * response length is invalid to complete the transaction.
-				 */
-				if (!tmp || tmp > I2C_SMBUS_BLOCK_MAX)
-					tmp = 1;
+				if (len > 2) {
+					/*
+					 * Caller-sized buffer: preserve reset and invalid
+					 * headers, reading the full buffer in those cases.
+					 * At least one more byte must carry STOP because
+					 * only the length byte has been queued so far.
+					 */
+					len = i2c_dw_recv_len(dev,
+						(tmp > 1 && tmp <= len) ? tmp : len,
+						true);
+				} else {
+					/* Invalid SMBus lengths still need a STOP read. */
+					if (!tmp || tmp > I2C_SMBUS_BLOCK_MAX)
+						tmp = 1;
 
-				len = i2c_dw_recv_len(dev, tmp);
+					len = i2c_dw_recv_len(dev, tmp, false);
+				}
 			}
 			*buf++ = tmp;
 			dev->rx_outstanding--;

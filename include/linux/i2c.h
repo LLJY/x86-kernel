@@ -725,6 +725,12 @@ struct i2c_adapter_quirks {
 #define I2C_AQ_NO_ZERO_LEN		(I2C_AQ_NO_ZERO_LEN_READ | I2C_AQ_NO_ZERO_LEN_WRITE)
 /* adapter cannot do repeated START */
 #define I2C_AQ_NO_REP_START		BIT(7)
+/*
+ * I2C_M_RECV_LEN with msg.len > 2 uses the first byte as the total read
+ * length, bounded by msg.len. Lengths 0, 1 or above msg.len read the full
+ * buffer instead. SMBus block reads (msg.len <= 2) retain their usual meaning.
+ */
+#define I2C_AQ_RECV_LEN_TOTAL		BIT(8)
 
 /*
  * i2c_adapter is the structure used to identify a physical i2c bus along

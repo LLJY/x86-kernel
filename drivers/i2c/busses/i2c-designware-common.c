@@ -886,6 +886,10 @@ static const struct i2c_adapter_quirks i2c_dw_quirks = {
 	.flags = I2C_AQ_NO_ZERO_LEN,
 };
 
+static const struct i2c_adapter_quirks i2c_dw_recv_len_quirks = {
+	.flags = I2C_AQ_NO_ZERO_LEN | I2C_AQ_RECV_LEN_TOTAL,
+};
+
 int i2c_dw_probe(struct dw_i2c_dev *dev)
 {
 	struct i2c_adapter *adap = &dev->adapter;
@@ -919,7 +923,12 @@ int i2c_dw_probe(struct dw_i2c_dev *dev)
 
 	adap->retries = 3;
 	adap->algo = &i2c_dw_algo;
-	adap->quirks = &i2c_dw_quirks;
+	/* The AMD GPU transfer path does not implement variable-length reads. */
+	if (dev->mode == DW_IC_MASTER &&
+	    (dev->flags & MODEL_MASK) != MODEL_AMD_NAVI_GPU)
+		adap->quirks = &i2c_dw_recv_len_quirks;
+	else
+		adap->quirks = &i2c_dw_quirks;
 	adap->dev.parent = dev->dev;
 	i2c_set_adapdata(adap, dev);
 
