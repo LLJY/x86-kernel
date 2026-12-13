@@ -199,6 +199,9 @@ config LZ4HC_COMPRESS
 config LZ4_DECOMPRESS
 	tristate
 
+config LZ4_LIB
+	def_tristate LZ4_COMPRESS || LZ4HC_COMPRESS || LZ4_DECOMPRESS
+
 config ZSTD_COMMON
 	select XXHASH
 	tristate
