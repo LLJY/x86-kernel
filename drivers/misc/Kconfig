@@ -568,6 +568,12 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config V4L2LOOPBACK
+	tristate "Virtual Video4Linux loopback device"
+	depends on VIDEO_DEV && m
+	help
+	  Create virtual cameras fed by userspace video producers.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
