@@ -99,6 +99,7 @@ struct driver_private {
  *		    resources needed by the device; typically because it depends
  *		    on another driver getting probed first.
  * @async_driver: pointer to device driver awaiting probe via async_probe
+ * @wait_for_shutdown: A child or consumer has pending asynchronous shutdown.
  * @deferred_probe_reason: capture the -EPROBE_DEFER message emitted with
  *			   dev_err_probe() for later retrieval via debugfs
  * @device: pointer back to the struct device that this structure is
@@ -120,6 +121,7 @@ struct device_private {
 	char *deferred_probe_reason;
 	struct device *device;
 	u8 dead:1;
+	bool wait_for_shutdown;
 };
 #define to_device_private_parent(obj)	\
 	container_of(obj, struct device_private, knode_parent)

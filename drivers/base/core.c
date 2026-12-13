@@ -9,6 +9,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/async.h>
 #include <linux/blkdev.h>
 #include <linux/cleanup.h>
 #include <linux/cpufreq.h>
@@ -4871,8 +4872,9 @@ out:
 	return error;
 }
 
-static void shutdown_one_device(struct device *dev)
+static void shutdown_one_device(void *data, async_cookie_t cookie)
 {
+	struct device *dev = data;
 	struct device *parent = dev->parent;
 
 	if (parent)
@@ -4908,7 +4910,11 @@ static void shutdown_one_device(struct device *dev)
  */
 void device_shutdown(void)
 {
-	struct device *dev;
+	ASYNC_DOMAIN_EXCLUSIVE(shutdown);
+	struct device *dev, *parent;
+	struct device_link *link;
+	bool async;
+	int idx;
 
 	wait_for_device_probe();
 	device_block_probing();
@@ -4930,7 +4936,7 @@ void device_shutdown(void)
 		 * prevent it from being freed because parent's
 		 * lock is to be held
 		 */
-		get_device(dev->parent);
+		parent = get_device(dev->parent);
 		get_device(dev);
 		/*
 		 * Make sure the device is off the kset list, in the
@@ -4939,11 +4945,32 @@ void device_shutdown(void)
 		list_del_init(&dev->kobj.entry);
 		spin_unlock(&devices_kset->list_lock);
 
-		shutdown_one_device(dev);
+		/* Keep reverse registration order and drain before suppliers. */
+		if (dev->p->wait_for_shutdown)
+			async_synchronize_full_domain(&shutdown);
+
+		device_lock(dev);
+		async = dev->driver && dev->driver->async_shutdown;
+		device_unlock(dev);
+		if (async) {
+			if (parent)
+				parent->p->wait_for_shutdown = true;
+			idx = device_links_read_lock();
+			list_for_each_entry_rcu(link, &dev->links.suppliers, c_node,
+						device_links_read_lock_held()) {
+				if (!device_link_flag_is_sync_state_only(link->flags))
+					link->supplier->p->wait_for_shutdown = true;
+			}
+			device_links_read_unlock(idx);
+			async_schedule_domain(shutdown_one_device, dev, &shutdown);
+		} else {
+			shutdown_one_device(dev, 0);
+		}
 
 		spin_lock(&devices_kset->list_lock);
 	}
 	spin_unlock(&devices_kset->list_lock);
+	async_synchronize_full_domain(&shutdown);
 }
 
 /*
