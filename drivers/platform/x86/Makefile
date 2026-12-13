@@ -4,6 +4,8 @@
 # x86 Platform-Specific Drivers
 #
 
+obj-$(CONFIG_ACPI_CALL)		+= acpi_call.o
+
 # Windows Management Interface
 obj-$(CONFIG_WMI_BMOF)		+= wmi-bmof.o
 
