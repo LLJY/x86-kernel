@@ -1064,6 +1064,12 @@ void mhi_unregister_controller(struct mhi_controller *mhi_cntrl)
 	struct mhi_chan *mhi_chan = mhi_cntrl->mhi_chan;
 	unsigned int i;
 
+	/* A failed resume after mhi_power_down_keep_dev() may leave clients
+	 * registered even though no transfer context could be allocated.
+	 * Unbind them while the controller and channel array still exist.
+	 */
+	device_for_each_child(&mhi_dev->dev, NULL, mhi_destroy_device);
+
 	mhi_deinit_free_irq(mhi_cntrl);
 	mhi_destroy_debugfs(mhi_cntrl);
 
@@ -1345,6 +1351,11 @@ static void mhi_remove(struct device *dev)
 	/* Skip if it is a controller device */
 	if (mhi_dev->dev_type == MHI_DEVICE_CONTROLLER)
 		return;
+
+	if (!mhi_cntrl->mhi_ctxt) {
+		mhi_drv->remove(mhi_dev);
+		return;
+	}
 
 	/* Reset both channels */
 	for (dir = 0; dir < 2; dir++) {

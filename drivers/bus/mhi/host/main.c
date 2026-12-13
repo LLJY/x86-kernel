@@ -334,6 +334,18 @@ int mhi_destroy_device(struct device *dev, void *data)
 
 	/* Notify the client and remove the device from MHI bus */
 	device_del(dev);
+
+	/* The final reference can outlive the controller's channel array.
+	 * Don't let a late release clear a replacement device's links.
+	 */
+	if (ul_chan) {
+		ul_chan->mhi_dev = NULL;
+		mhi_dev->ul_chan = NULL;
+	}
+	if (dl_chan) {
+		dl_chan->mhi_dev = NULL;
+		mhi_dev->dl_chan = NULL;
+	}
 	put_device(dev);
 
 	return 0;
@@ -1606,6 +1618,9 @@ void mhi_unprepare_from_transfer(struct mhi_device *mhi_dev)
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
 	struct mhi_chan *mhi_chan;
 	int dir;
+
+	if (!mhi_cntrl->mhi_ctxt)
+		return;
 
 	for (dir = 0; dir < 2; dir++) {
 		mhi_chan = dir ? mhi_dev->ul_chan : mhi_dev->dl_chan;
