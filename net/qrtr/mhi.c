@@ -6,6 +6,7 @@
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/skbuff.h>
+#include <linux/soc/qcom/qrtr-mhi.h>
 #include <net/sock.h>
 
 #include "qrtr.h"
@@ -14,6 +15,8 @@ struct qrtr_mhi_dev {
 	struct qrtr_endpoint ep;
 	struct mhi_device *mhi_dev;
 	struct device *dev;
+	bool suspended;
+	bool deferred;
 };
 
 /* From MHI to QRTR */
@@ -152,7 +155,8 @@ static void qcom_mhi_qrtr_remove(struct mhi_device *mhi_dev)
 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
 
 	qrtr_endpoint_unregister(&qdev->ep);
-	mhi_unprepare_from_transfer(mhi_dev);
+	if (!qdev->suspended)
+		mhi_unprepare_from_transfer(mhi_dev);
 	dev_set_drvdata(&mhi_dev->dev, NULL);
 }
 
@@ -164,8 +168,12 @@ MODULE_DEVICE_TABLE(mhi, qcom_mhi_qrtr_id_table);
 
 static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 {
-	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
+	struct mhi_device *mhi_dev = qdev->mhi_dev;
 	enum mhi_state state;
+
+	if (qdev->suspended)
+		return 0;
 
 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
 	/*
@@ -176,25 +184,16 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 		return 0;
 
 	mhi_unprepare_from_transfer(mhi_dev);
+	qdev->suspended = true;
 
 	return 0;
 }
 
-static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
+static int qcom_mhi_qrtr_restore(struct qrtr_mhi_dev *qdev)
 {
-	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
-	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
-	enum mhi_state state;
+	struct mhi_device *mhi_dev = qdev->mhi_dev;
+	struct device *dev = qdev->dev;
 	int rc;
-
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
-	/*
-	 * If the device is in suspend state, we won't unprepare channels
-	 * in suspend callback, therefore no need to prepare channels when
-	 * resume.
-	 */
-	if (state == MHI_STATE_M3)
-		return 0;
 
 	rc = mhi_prepare_for_transfer(mhi_dev);
 	if (rc) {
@@ -203,12 +202,29 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 	}
 
 	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
-	if (rc)
+	if (rc) {
+		mhi_unprepare_from_transfer(mhi_dev);
 		return rc;
+	}
 
+	qdev->suspended = false;
+	qdev->deferred = false;
 	qrtr_endpoint_hello(&qdev->ep);
 
 	return 0;
+}
+
+static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
+{
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
+
+	/* M3 keeps the channels prepared. A deferred cold restart instead
+	 * hands channel setup to the parent after synchronous MHI power-up.
+	 */
+	if (!qdev->suspended || qdev->deferred)
+		return 0;
+
+	return qcom_mhi_qrtr_restore(qdev);
 }
 
 static const struct dev_pm_ops qcom_mhi_qrtr_pm_ops = {
@@ -227,6 +243,53 @@ static struct mhi_driver qcom_mhi_qrtr_driver = {
 		.pm = &qcom_mhi_qrtr_pm_ops,
 	},
 };
+
+/* Reacquire the bound child each time: a failed power-up can remove IPCR.
+ * Never keep driver data across the asynchronous part of the transition.
+ */
+static int qrtr_mhi_resume_child(struct device *dev, void *data)
+{
+	bool complete = *(bool *)data;
+	struct qrtr_mhi_dev *qdev;
+	int ret;
+
+	guard(device)(dev);
+	if (dev->driver != &qcom_mhi_qrtr_driver.driver)
+		return 0;
+
+	qdev = dev_get_drvdata(dev);
+	if (!qdev->suspended || qdev->deferred != complete)
+		return -EINVAL;
+	if (!complete) {
+		qdev->deferred = true;
+		return 1;
+	}
+
+	ret = qcom_mhi_qrtr_restore(qdev);
+	return ret ?: 1;
+}
+
+static int qrtr_mhi_handoff(struct mhi_controller *cntrl, bool complete)
+{
+	int ret;
+
+	ret = device_for_each_child(&cntrl->mhi_dev->dev, &complete, qrtr_mhi_resume_child);
+	return ret > 0 ? 0 : (ret ?: -ENODEV);
+}
+
+/* Called from the parent's resume_early, before the IPCR callback. */
+int qrtr_mhi_defer_resume(struct mhi_controller *cntrl)
+{
+	return qrtr_mhi_handoff(cntrl, false);
+}
+EXPORT_SYMBOL_GPL(qrtr_mhi_defer_resume);
+
+/* Called after the early resume phase, with the controller powered up. */
+int qrtr_mhi_complete_resume(struct mhi_controller *cntrl)
+{
+	return qrtr_mhi_handoff(cntrl, true);
+}
+EXPORT_SYMBOL_GPL(qrtr_mhi_complete_resume);
 
 module_mhi_driver(qcom_mhi_qrtr_driver);
 
