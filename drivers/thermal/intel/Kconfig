@@ -12,8 +12,15 @@ config INTEL_POWERCLAMP
 	  user interface is exposed via generic thermal framework.
 
 config X86_THERMAL_VECTOR
-	def_bool y
+	bool "Intel thermal interrupt support"
+	default y
 	depends on X86 && CPU_SUP_INTEL && X86_LOCAL_APIC
+	help
+	  Handle Intel processor thermal interrupts, including package thermal
+	  notifications, hardware feedback and HWP notifications. Disabling this
+	  removes these notifications, but does not disable autonomous hardware
+	  throttling or firmware thermal protection. This does not affect AMD
+	  thermal drivers. If unsure, say Y.
 
 config X86_MCE_THERMAL_VERBOSE
 	bool "Verbose thermal event reporting"
