@@ -214,6 +214,12 @@ config RUSTC_HAS_APXF
 	def_bool (RUSTC_VERSION >= 108800 && RUSTC_LLVM_MAJOR_VERSION >= 23) || \
 		 RUSTC_VERSION >= 109300
 
+config CC_HAS_ZNVER5
+	def_bool X86_64 && $(cc-option,-march=znver5)
+
+config RUSTC_HAS_ZNVER5
+	def_bool $(success,$(RUSTC) --print target-cpus --target=x86_64-unknown-none | grep -Eq '^[[:space:]]*znver5([[:space:]]|$)')
+
 choice
 	prompt "x86_64 Compiler Build Optimization"
 	default GENERIC_CPU
@@ -247,6 +253,15 @@ config MZEN4
 	  Select this for AMD Family 19h Zen 4 processors.
 
           Enables -march=znver4
+
+config MZEN5
+	bool "AMD Zen 5"
+	depends on X86_64 && CC_HAS_ZNVER5
+	depends on !RUST || RUSTC_HAS_ZNVER5
+	help
+	  Select this for AMD Family 1Ah Zen 5 processors.
+	  Enables -march=znver5 for C and the znver5 target CPU for Rust.
+	  The build machine does not need to have a Zen 5 processor.
 
 endchoice
 
