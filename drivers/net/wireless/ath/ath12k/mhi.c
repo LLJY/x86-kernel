@@ -427,17 +427,7 @@ static int ath12k_mhi_set_state(struct ath12k_pci *ab_pci,
 		ret = 0;
 		break;
 	case ATH12K_MHI_POWER_ON:
-		/* In case of resume, QRTR's resume_early() is called
-		 * right after ath12k' resume_early(). Since QRTR requires
-		 * MHI mission mode state when preparing IPCR channels
-		 * (see ee_mask of that channel), we need to use the 'sync'
-		 * version here to make sure MHI is in that state when we
-		 * return. Or QRTR might resume before that state comes,
-		 * and as a result it fails.
-		 *
-		 * The 'sync' version works for non-resume (normal power on)
-		 * case as well.
-		 */
+		/* Both normal and deferred IPCR setup require mission mode. */
 		ret = mhi_sync_power_up(ab_pci->mhi_ctrl);
 		break;
 	case ATH12K_MHI_POWER_OFF:
@@ -507,10 +497,12 @@ void ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
 	 * workaround, otherwise ath12k_core_resume() will timeout
 	 * during resume.
 	 */
-	if (is_suspend)
-		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF_KEEP_DEV);
-	else
-		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF);
+	if (test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state)) {
+		if (is_suspend)
+			ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF_KEEP_DEV);
+		else
+			ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF);
+	}
 
 	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
 }
