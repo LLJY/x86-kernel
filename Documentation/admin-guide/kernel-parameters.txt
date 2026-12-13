@@ -7661,6 +7661,12 @@ Kernel parameters
 			causing a major performance hit, and the space where
 			machines are deployed is by other means guarded.
 
+	tpm.pluton_on_demand= [HW,TPM]
+			Set to 1 to rely on TPM 2.0 on-demand self-tests on
+			Framework FRANMGCP09 with Microsoft Pluton. Untested
+			functions may incur latency or fail at first use rather
+			than during boot. Default: 0 (request remaining tests).
+
 	tpm_crb_ffa.busy_timeout_ms= [ARM64,TPM]
 			Maximum time in milliseconds to retry sending a message
 			to the TPM service before giving up. This parameter controls

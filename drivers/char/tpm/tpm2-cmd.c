@@ -15,7 +15,12 @@
 #include "linux/tpm.h"
 #include "tpm.h"
 #include <crypto/hash_info.h>
+#include <linux/dmi.h>
 #include <linux/unaligned.h>
+
+static bool pluton_on_demand;
+module_param(pluton_on_demand, bool, 0444);
+MODULE_PARM_DESC(pluton_on_demand, "Use on-demand self-tests on Framework FRANMGCP09 Pluton");
 
 static bool disable_pcr_integrity;
 module_param(disable_pcr_integrity, bool, 0444);
@@ -686,6 +691,31 @@ static int tpm2_startup(struct tpm_chip *chip)
 	return tpm_transmit_cmd(chip, buf, 0, "attempting to start the TPM");
 }
 
+/*
+ * TPM Library Part 1, 9.3: untested functions are tested on first use.
+ * The identity queries also check that firmware already started the TPM.
+ * Fall back to the normal self-test and Startup recovery on any mismatch.
+ */
+static bool tpm2_pluton_on_demand(struct tpm_chip *chip)
+{
+	u32 value;
+
+	if (!pluton_on_demand || !dmi_match(DMI_BOARD_NAME, "FRANMGCP09") ||
+	    !chip->dev.parent || strcmp(dev_driver_string(chip->dev.parent), "tpm_crb_acpi"))
+		return false;
+
+	if (tpm2_get_tpm_pt(chip, TPM2_PT_MANUFACTURER, &value, NULL) ||
+	    value != 0x4d534654 || /* MSFT */
+	    tpm2_get_tpm_pt(chip, TPM2_PT_VENDOR_STRING_1, &value, NULL) ||
+	    value != 0x506c7574 || /* Plut */
+	    tpm2_get_tpm_pt(chip, TPM2_PT_VENDOR_STRING_2, &value, NULL) ||
+	    value != 0x6f6e2e54) /* on.T */
+		return false;
+
+	dev_info(&chip->dev, "Pluton: using on-demand TPM2 self-tests\n");
+	return true;
+}
+
 /**
  * tpm2_auto_startup - Perform the standard automatic TPM initialization
  *                     sequence
@@ -701,7 +731,8 @@ int tpm2_auto_startup(struct tpm_chip *chip)
 	if (rc)
 		goto out;
 
-	rc = tpm2_do_selftest(chip);
+	if (!tpm2_pluton_on_demand(chip))
+		rc = tpm2_do_selftest(chip);
 	if (rc && rc != TPM2_RC_INITIALIZE)
 		goto out;
 
