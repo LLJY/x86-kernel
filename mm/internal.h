@@ -65,7 +65,32 @@ void lru_add_drain_cpu_zone(struct zone *zone);
 void folio_deactivate(struct folio *folio);
 void folio_mark_lazyfree(struct folio *folio);
 
+#ifdef CONFIG_KSWAPD_EARLY_STOP
 extern atomic_long_t kswapd_waiters;
+#endif
+
+static inline void kswapd_waiter_inc(void)
+{
+#ifdef CONFIG_KSWAPD_EARLY_STOP
+	atomic_long_inc(&kswapd_waiters);
+#endif
+}
+
+static inline void kswapd_waiter_dec(void)
+{
+#ifdef CONFIG_KSWAPD_EARLY_STOP
+	atomic_long_dec(&kswapd_waiters);
+#endif
+}
+
+static inline bool kswapd_should_stop_early(void)
+{
+#ifdef CONFIG_KSWAPD_EARLY_STOP
+	return !atomic_long_read(&kswapd_waiters);
+#else
+	return false;
+#endif
+}
 
 /* mm/vmscan.c */
 unsigned long zone_reclaimable_pages(struct zone *zone);

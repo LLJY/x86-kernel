@@ -1400,6 +1400,17 @@ config PTE_MARKER_UFFD_WP
 	  purposes.  It is required to enable userfaultfd write protection on
 	  file-backed memory types like shmem and hugetlbfs.
 
+config KSWAPD_EARLY_STOP
+	bool "Stop kswapd when allocation waiters finish (EXPERIMENTAL)"
+	depends on !LRU_GEN
+	default n
+	help
+	  Stop background reclaim once no slow-path allocations or throttled
+	  direct reclaimers are waiting for kswapd. This may reduce reclaim
+	  work, but can leave the node below its high watermark and increase
+	  subsequent allocation stalls. It is not compatible with Multi-Gen
+	  LRU's background aging and reclaim policy. If unsure, say N.
+
 # multi-gen LRU {
 config LRU_GEN
 	bool "Multi-Gen LRU"

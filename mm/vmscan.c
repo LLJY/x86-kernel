@@ -6961,7 +6961,7 @@ static bool allow_direct_reclaim(pg_data_t *pgdat, bool using_kswapd)
 
 	/* Count untracked direct reclaimers before waking kswapd. */
 	if (!using_kswapd && !wmark_ok)
-		atomic_long_inc(&kswapd_waiters);
+		kswapd_waiter_inc();
 
 	/* kswapd must be awake if processes are being throttled */
 	if (!wmark_ok && waitqueue_active(&pgdat->kswapd_wait)) {
@@ -7057,7 +7057,7 @@ static bool throttle_direct_reclaim(gfp_t gfp_mask, struct zonelist *zonelist,
 			allow_direct_reclaim(pgdat, true));
 
 	if (!(gfp_mask & __GFP_KSWAPD_RECLAIM))
-		atomic_long_dec(&kswapd_waiters);
+		kswapd_waiter_dec();
 
 	if (fatal_signal_pending(current))
 		return true;
@@ -7592,7 +7592,7 @@ restart:
 		__fs_reclaim_release(_THIS_IP_);
 		ret = kthread_freezable_should_stop(&was_frozen);
 		__fs_reclaim_acquire(_THIS_IP_);
-		if (was_frozen || ret || !atomic_long_read(&kswapd_waiters))
+		if (was_frozen || ret || kswapd_should_stop_early())
 			break;
 
 		/*

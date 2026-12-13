@@ -208,7 +208,10 @@ nodemask_t node_states[NR_NODE_STATES] __read_mostly = {
 EXPORT_SYMBOL(node_states);
 
 gfp_t gfp_allowed_mask __read_mostly = GFP_BOOT_MASK;
+
+#ifdef CONFIG_KSWAPD_EARLY_STOP
 atomic_long_t kswapd_waiters = ATOMIC_LONG_INIT(0);
+#endif
 
 #ifdef CONFIG_HUGETLB_PAGE_SIZE_VARIABLE
 unsigned int pageblock_order __read_mostly;
@@ -4922,7 +4925,7 @@ retry:
 	/* Ensure kswapd doesn't accidentally go to sleep as long as we loop */
 	if (alloc_flags & ALLOC_KSWAPD) {
 		if (!woke_kswapd) {
-			atomic_long_inc(&kswapd_waiters);
+			kswapd_waiter_inc();
 			woke_kswapd = true;
 		}
 		wake_all_kswapds(order, gfp_mask, ac);
@@ -5167,7 +5170,7 @@ got_pg:
 		goto restart;
 	}
 	if (woke_kswapd)
-		atomic_long_dec(&kswapd_waiters);
+		kswapd_waiter_dec();
 	return page;
 }
 
