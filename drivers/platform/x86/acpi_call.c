@@ -3,6 +3,7 @@
 #define BUILDING_ACPICA
 
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/kernel.h>
 #include <linux/version.h>
 #include <linux/proc_fs.h>
@@ -18,6 +19,7 @@
 #endif
 
 MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Invoke ACPI methods through /proc/acpi/call");
 
 /* Uncomment the following line to enable debug messages */
 /*
@@ -34,6 +36,7 @@ MODULE_LICENSE("GPL");
 
 extern struct proc_dir_entry *acpi_root_dir;
 
+static DEFINE_MUTEX(call_lock);
 static char input_buffer[INPUT_BUFFER_SIZE];
 static char result_buffer[BUFFER_SIZE];
 static char not_called_message[11] = "not called";
@@ -140,7 +143,10 @@ static void do_acpi_call(const char * method, int argc, union acpi_object *argv)
 
     // reset the result buffer
     *result_buffer = '\0';
-    acpi_result_to_string(buffer.pointer);
+    if (buffer.pointer)
+        acpi_result_to_string(buffer.pointer);
+    else
+        strscpy(result_buffer, "ok");
     kfree(buffer.pointer);
 
 #ifdef DEBUG
@@ -150,7 +156,7 @@ static void do_acpi_call(const char * method, int argc, union acpi_object *argv)
 
 /** Decodes 2 hex characters to an u8 int
 */
-u8 decodeHex(char *hex) {
+static u8 decodeHex(char *hex) {
     char buf[3] = { hex[0], hex[1], 0};
     return (u8) simple_strtoul(buf, NULL, 16);
 }
@@ -175,7 +181,7 @@ static char *parse_acpi_args(char *input, int *nargs, union acpi_object **args)
     if (*s == 0)
         return input;
 
-    *args = (union acpi_object *) kmalloc(MAX_ACPI_ARGS * sizeof(union acpi_object), GFP_KERNEL);
+    *args = kcalloc(MAX_ACPI_ARGS, sizeof(**args), GFP_KERNEL);
     if (!*args) {
         printk(KERN_ERR "acpi_call: unable to allocate buffer\n");
         return NULL;
@@ -185,8 +191,12 @@ static char *parse_acpi_args(char *input, int *nargs, union acpi_object **args)
         if (*s == ' ') {
             if (*nargs == 0)
                 *s = 0; // change first space to nul
-            ++ *nargs;
-            ++ s;
+            s = skip_spaces(s + 1);
+            if (!*s)
+                break;
+            if (*nargs == MAX_ACPI_ARGS)
+                goto err;
+            ++*nargs;
         } else {
             union acpi_object *arg = (*args) + (*nargs - 1);
             if (*s == '"') {
@@ -287,6 +297,7 @@ err:
         if ((*args)[i].type == ACPI_TYPE_BUFFER && (*args)[i].buffer.pointer)
             kfree((*args)[i].buffer.pointer);
     kfree(*args);
+    *args = NULL;
     return NULL;
 }
 
@@ -304,7 +315,9 @@ static int acpi_proc_write( struct file *filp, const char __user *buff,
     int nargs, i;
     char *method;
 
-    memset(input_buffer, 0, INPUT_BUFFER_SIZE);
+    if (!len)
+        return 0;
+    guard(mutex)(&call_lock);
     if (len > sizeof(input_buffer) - 1) {
 #ifdef HAVE_PROC_CREATE
         printk(KERN_ERR "acpi_call: Input too long! (%zu)\n", len);
@@ -322,16 +335,13 @@ static int acpi_proc_write( struct file *filp, const char __user *buff,
         input_buffer[len-1] = '\0';
 
     method = parse_acpi_args(input_buffer, &nargs, &args);
-    if (method) {
-        do_acpi_call(method, nargs, args);
-        if (args) {
-            for (i=0; i<nargs; i++)
-                if (args[i].type == ACPI_TYPE_BUFFER)
-                    kfree(args[i].buffer.pointer);
-        }
-    }
-    if (args)
-        kfree(args);
+    if (!method)
+        return -EINVAL;
+    do_acpi_call(method, nargs, args);
+    for (i = 0; i < nargs; i++)
+        if (args[i].type == ACPI_TYPE_BUFFER)
+            kfree(args[i].buffer.pointer);
+    kfree(args);
 
     return len;
 }
@@ -347,7 +357,10 @@ static ssize_t acpi_proc_read( struct file *filp, char __user *buff,
             size_t count, loff_t *off )
 {
     ssize_t ret;
-    int len = strlen(result_buffer);
+    int len;
+
+    guard(mutex)(&call_lock);
+    len = strlen(result_buffer);
 
     if(len == 0) {
         ret = simple_read_from_buffer(buff, count, off, not_called_message, strlen(not_called_message) + 1);
