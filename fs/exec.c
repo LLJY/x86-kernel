@@ -1918,6 +1918,17 @@ static int do_execveat_common(int fd, struct filename *filename,
 	 * further execve() calls fail. */
 	current->flags &= ~PF_NPROC_EXCEEDED;
 
+	/* Avoid allocating an mm for missing candidates in a PATH search. */
+	if (fd == AT_FDCWD && !flags && filename->name[0] == '/') {
+		struct path path;
+
+		retval = filename_lookup(fd, filename, 0, &path, NULL);
+		if (retval == -ENOENT)
+			return retval;
+		if (!retval)
+			path_put(&path);
+	}
+
 	CLASS(bprm, bprm)(fd, filename, flags);
 	if (IS_ERR(bprm))
 		return PTR_ERR(bprm);
