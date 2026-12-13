@@ -1389,8 +1389,14 @@ void ath12k_dp_rx_deliver_msdu(struct ath12k_pdev_dp *dp_pdev, struct napi_struc
 	pubsta = peer ? peer->sta : NULL;
 
 	status->link_valid = 0;
-	if (pubsta && pubsta->valid_links)
-		ath12k_hw_set_rx_link_id(dp->hw_params, peer, rxcb, status);
+	if (pubsta && pubsta->valid_links) {
+		int link_id = ath12k_hw_get_rx_link_id(dp->hw_params, peer, rxcb, status);
+
+		if (link_id >= 0) {
+			status->link_id = link_id;
+			status->link_valid = 1;
+		}
+	}
 
 	ath12k_dbg(dp->ab, ATH12K_DBG_DATA,
 		   "rx skb %p len %u peer %pM %d %s sn %u %s%s%s%s%s%s%s%s%s%s rate_idx %u vht_nss %u freq %u band %u flag 0x%x fcs-err %i mic-err %i amsdu-more %i\n",
