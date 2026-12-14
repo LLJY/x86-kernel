@@ -1890,29 +1890,52 @@ exit_restart:
 	complete(&ab->restart_completed);
 }
 
+static bool ath12k_core_reset_allowed(struct ath12k_base *ab)
+{
+	int fail_cont_count = atomic_read(&ab->fail_cont_count);
+
+	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags) ||
+	    !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags) ||
+	    fail_cont_count >= ATH12K_RESET_MAX_FAIL_COUNT_FINAL)
+		return false;
+
+	return fail_cont_count < ATH12K_RESET_MAX_FAIL_COUNT_FIRST ||
+	       time_after_eq(jiffies, ab->reset_fail_timeout);
+}
+
+int ath12k_core_schedule_recovery(struct ath12k_base *ab)
+{
+	if (!ath12k_core_reset_allowed(ab))
+		return -ESHUTDOWN;
+
+	/* Coalesce notifications for one crash, not failures during the
+	 * next boot. RECOVERY stays set until firmware reconfiguration.
+	 */
+	if (test_and_set_bit(ATH12K_FLAG_RESET_PENDING, &ab->dev_flags))
+		return 0;
+
+	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	if (!queue_work(ab->workqueue_aux, &ab->reset_work)) {
+		clear_bit(ATH12K_FLAG_RESET_PENDING, &ab->dev_flags);
+		return -EBUSY;
+	}
+
+	return 0;
+}
+
 static void ath12k_core_reset(struct work_struct *work)
 {
 	struct ath12k_base *ab = container_of(work, struct ath12k_base, reset_work);
 	struct ath12k_hw_group *ag = ab->ag;
-	int reset_count, fail_cont_count, i;
+	int reset_count, i;
 	long time_left;
 
-	if (!(test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags))) {
+	if (!ath12k_core_reset_allowed(ab)) {
+		clear_bit(ATH12K_FLAG_RESET_PENDING, &ab->dev_flags);
 		ath12k_warn(ab, "ignore reset dev flags 0x%lx\n", ab->dev_flags);
 		return;
 	}
-
-	/* Sometimes the recovery will fail and then the next all recovery fail,
-	 * this is to avoid infinite recovery since it can not recovery success
-	 */
-	fail_cont_count = atomic_read(&ab->fail_cont_count);
-
-	if (fail_cont_count >= ATH12K_RESET_MAX_FAIL_COUNT_FINAL)
-		return;
-
-	if (fail_cont_count >= ATH12K_RESET_MAX_FAIL_COUNT_FIRST &&
-	    time_before(jiffies, ab->reset_fail_timeout))
-		return;
 
 	reset_count = atomic_inc_return(&ab->reset_count);
 
@@ -1929,12 +1952,12 @@ static void ath12k_core_reset(struct work_struct *work)
 		if (time_left) {
 			ath12k_dbg(ab, ATH12K_DBG_BOOT, "to skip reset\n");
 			atomic_dec(&ab->reset_count);
+			clear_bit(ATH12K_FLAG_RESET_PENDING, &ab->dev_flags);
 			return;
 		}
 
 		ab->reset_fail_timeout = jiffies + ATH12K_RESET_FAIL_TIMEOUT_HZ;
-		/* Record the continuous recovery fail count when recovery failed*/
-		fail_cont_count = atomic_inc_return(&ab->fail_cont_count);
+		atomic_inc(&ab->fail_cont_count);
 	}
 
 	ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset starting\n");
@@ -1976,6 +1999,7 @@ static void ath12k_core_reset(struct work_struct *work)
 		if (!ab)
 			continue;
 
+		clear_bit(ATH12K_FLAG_RESET_PENDING, &ab->dev_flags);
 		ath12k_hif_power_up(ab);
 		ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset started\n");
 	}

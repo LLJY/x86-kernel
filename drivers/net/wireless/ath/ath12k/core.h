@@ -290,6 +290,7 @@ enum ath12k_dev_flags {
 	ATH12K_FLAG_MULTI_MSI_VECTORS,
 	ATH12K_FLAG_RESUME_BLOCKED,
 	ATH12K_FLAG_RESUME_PENDING,
+	ATH12K_FLAG_RESET_PENDING,
 };
 
 struct ath12k_tx_conf {
@@ -1315,6 +1316,7 @@ int ath12k_core_fetch_regdb(struct ath12k_base *ab, struct ath12k_board_data *bd
 int ath12k_core_check_dt(struct ath12k_base *ath12k);
 int ath12k_core_check_smbios(struct ath12k_base *ab);
 void ath12k_core_halt(struct ath12k *ar);
+int ath12k_core_schedule_recovery(struct ath12k_base *ab);
 int ath12k_core_resume_early(struct ath12k_base *ab);
 int ath12k_core_resume(struct ath12k_base *ab);
 int ath12k_core_suspend(struct ath12k_base *ab);

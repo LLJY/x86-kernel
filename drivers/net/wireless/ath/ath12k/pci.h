@@ -129,7 +129,6 @@ struct ath12k_pci {
 	char amss_path[100];
 	struct mhi_controller *mhi_ctrl;
 	unsigned long mhi_state;
-	enum mhi_callback mhi_pre_cb;
 	u32 register_window;
 
 	/* protects register_window above */

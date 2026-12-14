@@ -16,7 +16,6 @@
 #define MHI_TIMEOUT_DEFAULT_MS	90000
 #define OTP_INVALID_BOARD_ID	0xFFFF
 #define OTP_VALID_DUALMAC_BOARD_ID_MASK		0x1000
-#define MHI_CB_INVALID	0xff
 
 void ath12k_mhi_set_mhictrl_reset(struct ath12k_base *ab)
 {
@@ -140,6 +139,7 @@ static void ath12k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 {
 	struct ath12k_base *ab = dev_get_drvdata(mhi_cntrl->cntrl_dev);
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+	int ret;
 
 	ath12k_dbg(ab, ATH12K_DBG_BOOT, "mhi notify status reason %s\n",
 		   ath12k_mhi_op_callback_to_str(cb));
@@ -149,23 +149,19 @@ static void ath12k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 		ath12k_warn(ab, "firmware crashed: MHI_CB_SYS_ERROR\n");
 		break;
 	case MHI_CB_EE_RDDM:
-		if (ab_pci->mhi_pre_cb == MHI_CB_EE_RDDM) {
-			ath12k_dbg(ab, ATH12K_DBG_BOOT,
-				   "do not queue again for consecutive RDDM event\n");
-			break;
-		}
+		set_bit(ATH12K_MHI_RDDM, &ab_pci->mhi_state);
+		fallthrough;
+	case MHI_CB_FATAL_ERROR:
+		if (cb == MHI_CB_FATAL_ERROR)
+			ath12k_warn(ab, "firmware crashed: MHI_CB_FATAL_ERROR\n");
 
-		if (!(test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))) {
-			set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
-			set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
-			queue_work(ab->workqueue_aux, &ab->reset_work);
-		}
+		ret = ath12k_core_schedule_recovery(ab);
+		if (ret)
+			ath12k_warn(ab, "failed to schedule recovery: %d\n", ret);
 		break;
 	default:
 		break;
 	}
-
-	ab_pci->mhi_pre_cb = cb;
 }
 
 static int ath12k_mhi_op_read_reg(struct mhi_controller *mhi_cntrl,
@@ -196,7 +192,6 @@ int ath12k_mhi_register(struct ath12k_pci *ab_pci)
 	if (!mhi_ctrl)
 		return -ENOMEM;
 
-	ab_pci->mhi_pre_cb = MHI_CB_INVALID;
 	ab_pci->mhi_ctrl = mhi_ctrl;
 	mhi_ctrl->cntrl_dev = ab->dev;
 	mhi_ctrl->regs = ab->mem;
@@ -335,6 +330,8 @@ static void ath12k_mhi_set_state_bit(struct ath12k_pci *ab_pci,
 	case ATH12K_MHI_POWER_OFF_KEEP_DEV:
 	case ATH12K_MHI_FORCE_POWER_OFF:
 		clear_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state);
+		clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
+		clear_bit(ATH12K_MHI_RDDM, &ab_pci->mhi_state);
 		clear_bit(ATH12K_MHI_TRIGGER_RDDM, &ab_pci->mhi_state);
 		clear_bit(ATH12K_MHI_RDDM_DONE, &ab_pci->mhi_state);
 		break;

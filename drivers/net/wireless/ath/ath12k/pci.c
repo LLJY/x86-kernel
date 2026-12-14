@@ -1391,6 +1391,10 @@ static void ath12k_pci_coredump_download(struct ath12k_base *ab)
 	void *buf;
 	u32 dump_seg_sz[FW_CRASH_DUMP_TYPE_MAX] = {};
 
+	/* Fatal transport errors need recovery even when no RDDM arrives. */
+	if (!test_bit(ATH12K_MHI_RDDM, &ab_pci->mhi_state))
+		return;
+
 	ath12k_mhi_coredump(mhi_ctrl, false);
 
 	len = ath12k_pci_coredump_calculate_size(ab, dump_seg_sz);
