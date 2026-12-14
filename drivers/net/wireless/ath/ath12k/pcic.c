@@ -128,7 +128,6 @@ void ath12k_pcic_get_msi_address(struct ath12k_base *ab, u32 *msi_addr_lo,
 void ath12k_pcic_stop(struct ath12k_base *ab)
 {
 	ath12k_pci_ce_irq_disable_sync(ab);
-	timer_delete_sync(&ab->rx_replenish_retry);
 	ath12k_ce_cleanup_pipes(ab);
 }
 

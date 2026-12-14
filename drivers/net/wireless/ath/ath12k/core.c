@@ -1593,6 +1593,8 @@ static int ath12k_core_reconfigure_on_crash(struct ath12k_base *ab)
 {
 	int ret, total_vdev;
 
+	ath12k_hif_ce_irq_disable(ab);
+
 	mutex_lock(&ab->core_lock);
 	ath12k_thermal_unregister(ab);
 	ath12k_dp_pdev_free(ab);

@@ -401,7 +401,8 @@ static void ath12k_pci_ce_irqs_disable(struct ath12k_base *ab)
 {
 	int i;
 
-	clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
+	if (!test_and_clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
+		return;
 
 	for (i = 0; i < ab->hw_params->ce_count; i++) {
 		if (ath12k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
@@ -1004,7 +1005,9 @@ void ath12k_pci_cancel_workqueue(struct ath12k_base *ab)
 		if (ath12k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
 			continue;
 
-		cancel_work_sync(&ce_pipe->intr_wq);
+		/* A canceled worker must balance the interrupt handler's disable. */
+		if (cancel_work_sync(&ce_pipe->intr_wq))
+			enable_irq(ab->irq_num[ATH12K_MSI_IRQ_CE0_OFFSET + i]);
 	}
 }
 
@@ -1013,6 +1016,8 @@ void ath12k_pci_ce_irq_disable_sync(struct ath12k_base *ab)
 	ath12k_pci_ce_irqs_disable(ab);
 	ath12k_pci_sync_ce_irqs(ab);
 	ath12k_pci_cancel_workqueue(ab);
+	/* CE work and the retry callback must both stop before teardown. */
+	timer_delete_sync(&ab->rx_replenish_retry);
 }
 
 int ath12k_pci_map_service_to_pipe(struct ath12k_base *ab, u16 service_id,
@@ -1129,6 +1134,7 @@ void ath12k_pci_get_ce_msi_idx(struct ath12k_base *ab, u32 ce_id,
 void ath12k_pci_hif_ce_irq_enable(struct ath12k_base *ab)
 {
 	ath12k_pci_ce_irqs_enable(ab);
+	ath12k_ce_rx_post_buf(ab);
 }
 
 void ath12k_pci_hif_ce_irq_disable(struct ath12k_base *ab)
@@ -1536,6 +1542,9 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 			ath12k_mhi_stop(ab_pci, false);
 		return;
 	}
+
+	ath12k_pci_ext_irq_disable(ab);
+	ath12k_pci_ce_irq_disable_sync(ab);
 
 	/* restore aspm in case firmware bootup fails */
 	ath12k_pci_aspm_restore(ab_pci);
