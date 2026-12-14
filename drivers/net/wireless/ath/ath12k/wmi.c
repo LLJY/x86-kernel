@@ -7937,6 +7937,9 @@ static void ath12k_peer_sta_kickout_event(struct ath12k_base *ab, struct sk_buff
 		switch (arg.reason) {
 		case WMI_PEER_STA_KICKOUT_REASON_INACTIVITY:
 			if (arvif->ahvif->vif->type == NL80211_IFTYPE_STATION) {
+				if (ab->hw_rev == ATH12K_HW_WCN7850_HW20)
+					ath12k_info(ab, "bmiss vdev %u peer inactivity\n",
+						    arvif->vdev_id);
 				ath12k_mac_handle_beacon_miss(ar, arvif);
 				break;
 			}
@@ -7988,6 +7991,8 @@ static void ath12k_roam_event(struct ath12k_base *ab, struct sk_buff *skb)
 
 	switch (roam_reason) {
 	case WMI_ROAM_REASON_BEACON_MISS:
+		if (ab->hw_rev == ATH12K_HW_WCN7850_HW20)
+			ath12k_info(ab, "bmiss vdev %u firmware beacon miss\n", vdev_id);
 		ath12k_mac_handle_beacon_miss(ar, arvif);
 		break;
 	case WMI_ROAM_REASON_BETTER_AP:
