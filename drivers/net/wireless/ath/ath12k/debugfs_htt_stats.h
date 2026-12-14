@@ -10,7 +10,8 @@
 #include "dp_htt.h"
 
 #define ATH12K_HTT_STATS_BUF_SIZE		(1024 * 512)
-#define ATH12K_HTT_STATS_COOKIE_LSB		GENMASK_ULL(31, 0)
+#define ATH12K_HTT_STATS_COOKIE_PDEV		GENMASK_ULL(7, 0)
+#define ATH12K_HTT_STATS_COOKIE_SEQ		GENMASK_ULL(31, 8)
 #define ATH12K_HTT_STATS_COOKIE_MSB		GENMASK_ULL(63, 32)
 #define ATH12K_HTT_STATS_MAGIC_VALUE		0xF0F0F0F0
 #define ATH12K_HTT_STATS_SUBTYPE_MAX		16
@@ -304,9 +305,8 @@ enum ath12k_htt_stats_reset_cfg_param_alloc_pos {
 };
 
 struct debug_htt_stats_req {
-	bool done;
+	u64 cookie;
 	bool override_cfg_param;
-	u8 pdev_id;
 	enum ath12k_dbg_htt_ext_stats_type type;
 	u32 cfg_param[4];
 	u8 peer_addr[ETH_ALEN];

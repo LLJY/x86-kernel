@@ -6112,7 +6112,9 @@ void ath12k_debugfs_htt_ext_stats_handler(struct ath12k_base *ab,
 	u32 len, pdev_id, stats_info;
 	u64 cookie;
 	int ret;
-	bool send_completion = false;
+
+	if (skb->len < sizeof(*msg))
+		return;
 
 	msg = (struct ath12k_htt_extd_stats_msg *)skb->data;
 	cookie = le64_to_cpu(msg->cookie);
@@ -6123,7 +6125,7 @@ void ath12k_debugfs_htt_ext_stats_handler(struct ath12k_base *ab,
 		return;
 	}
 
-	pdev_id = u64_get_bits(cookie, ATH12K_HTT_STATS_COOKIE_LSB);
+	pdev_id = u64_get_bits(cookie, ATH12K_HTT_STATS_COOKIE_PDEV);
 	rcu_read_lock();
 	ar = ath12k_mac_get_ar_by_pdev_id(ab, pdev_id);
 	if (!ar) {
@@ -6131,21 +6133,13 @@ void ath12k_debugfs_htt_ext_stats_handler(struct ath12k_base *ab,
 		goto exit;
 	}
 
-	stats_req = ar->debug.htt_stats.stats_req;
-	if (!stats_req)
+	stats_req = rcu_dereference(ar->debug.htt_stats.stats_req);
+	if (!stats_req || stats_req->cookie != cookie)
 		goto exit;
 
-	spin_lock_bh(&ar->data_lock);
-
 	stats_info = le32_to_cpu(msg->info1);
-	stats_req->done = u32_get_bits(stats_info, ATH12K_HTT_T2H_EXT_STATS_INFO1_DONE);
-	if (stats_req->done)
-		send_completion = true;
-
-	spin_unlock_bh(&ar->data_lock);
-
 	len = u32_get_bits(stats_info, ATH12K_HTT_T2H_EXT_STATS_INFO1_LENGTH);
-	if (len > skb->len) {
+	if (len > skb->len - sizeof(*msg)) {
 		ath12k_warn(ab, "invalid length %d for HTT stats", len);
 		goto exit;
 	}
@@ -6156,7 +6150,7 @@ void ath12k_debugfs_htt_ext_stats_handler(struct ath12k_base *ab,
 	if (ret)
 		ath12k_warn(ab, "Failed to parse tlv %d\n", ret);
 
-	if (send_completion)
+	if (stats_info & ATH12K_HTT_T2H_EXT_STATS_INFO1_DONE)
 		complete(&stats_req->htt_stats_rcvd);
 exit:
 	rcu_read_unlock();
@@ -6230,9 +6224,10 @@ static const struct file_operations fops_htt_stats_type = {
 	.llseek = default_llseek,
 };
 
-static int ath12k_debugfs_htt_stats_req(struct ath12k *ar)
+static int ath12k_debugfs_htt_stats_req(struct ath12k *ar,
+					struct debug_htt_stats_req *stats_req)
 {
-	struct debug_htt_stats_req *stats_req = ar->debug.htt_stats.stats_req;
+	struct ath12k_dbg_htt_stats *htt = &ar->debug.htt_stats;
 	enum ath12k_dbg_htt_ext_stats_type type = stats_req->type;
 	u64 cookie;
 	int ret, pdev_id;
@@ -6243,12 +6238,12 @@ static int ath12k_debugfs_htt_stats_req(struct ath12k *ar)
 	init_completion(&stats_req->htt_stats_rcvd);
 
 	pdev_id = ath12k_mac_get_target_pdev_id(ar);
-	stats_req->done = false;
-	stats_req->pdev_id = pdev_id;
-
+	/* A late reply from a timed-out request must not complete its successor. */
 	cookie = u64_encode_bits(ATH12K_HTT_STATS_MAGIC_VALUE,
 				 ATH12K_HTT_STATS_COOKIE_MSB);
-	cookie |= u64_encode_bits(pdev_id, ATH12K_HTT_STATS_COOKIE_LSB);
+	cookie |= u64_encode_bits(++htt->sequence, ATH12K_HTT_STATS_COOKIE_SEQ);
+	cookie |= u64_encode_bits(pdev_id, ATH12K_HTT_STATS_COOKIE_PDEV);
+	stats_req->cookie = cookie;
 
 	if (stats_req->override_cfg_param) {
 		cfg_params.cfg0 = stats_req->cfg_param[0];
@@ -6257,23 +6252,19 @@ static int ath12k_debugfs_htt_stats_req(struct ath12k *ar)
 		cfg_params.cfg3 = stats_req->cfg_param[3];
 	}
 
+	rcu_assign_pointer(htt->stats_req, stats_req);
 	ret = ath12k_dp_tx_htt_h2t_ext_stats_req(ar, type, &cfg_params, cookie);
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to send htt stats request: %d\n", ret);
-		return ret;
-	}
-	if (!wait_for_completion_timeout(&stats_req->htt_stats_rcvd, 3 * HZ)) {
-		spin_lock_bh(&ar->data_lock);
-		if (!stats_req->done) {
-			stats_req->done = true;
-			spin_unlock_bh(&ar->data_lock);
-			ath12k_warn(ar->ab, "stats request timed out\n");
-			return -ETIMEDOUT;
-		}
-		spin_unlock_bh(&ar->data_lock);
+	} else if (!wait_for_completion_timeout(&stats_req->htt_stats_rcvd, 3 * HZ)) {
+		ath12k_warn(ar->ab, "stats request timed out\n");
+		ret = -ETIMEDOUT;
 	}
 
-	return 0;
+	/* Drain parsers before exposing the completed buffer or freeing it. */
+	rcu_assign_pointer(htt->stats_req, NULL);
+	synchronize_rcu();
+	return ret;
 }
 
 static int ath12k_open_htt_stats(struct inode *inode,
@@ -6281,21 +6272,22 @@ static int ath12k_open_htt_stats(struct inode *inode,
 {
 	struct ath12k *ar = inode->i_private;
 	struct debug_htt_stats_req *stats_req;
-	enum ath12k_dbg_htt_ext_stats_type type = ar->debug.htt_stats.type;
 	struct ath12k_hw *ah = ath12k_ar_to_ah(ar);
 	int ret;
 
-	if (type == ATH12K_DBG_HTT_EXT_STATS_RESET)
-		return -EPERM;
-
 	wiphy_lock(ath12k_ar_to_hw(ar)->wiphy);
+
+	if (ar->debug.htt_stats.type == ATH12K_DBG_HTT_EXT_STATS_RESET) {
+		ret = -EPERM;
+		goto err_unlock;
+	}
 
 	if (ah->state != ATH12K_HW_STATE_ON) {
 		ret = -ENETDOWN;
 		goto err_unlock;
 	}
 
-	if (ar->debug.htt_stats.stats_req) {
+	if (ar->debug.htt_stats.open) {
 		ret = -EAGAIN;
 		goto err_unlock;
 	}
@@ -6306,8 +6298,7 @@ static int ath12k_open_htt_stats(struct inode *inode,
 		goto err_unlock;
 	}
 
-	ar->debug.htt_stats.stats_req = stats_req;
-	stats_req->type = type;
+	stats_req->type = ar->debug.htt_stats.type;
 	stats_req->cfg_param[0] = ar->debug.htt_stats.cfg_param[0];
 	stats_req->cfg_param[1] = ar->debug.htt_stats.cfg_param[1];
 	stats_req->cfg_param[2] = ar->debug.htt_stats.cfg_param[2];
@@ -6317,10 +6308,11 @@ static int ath12k_open_htt_stats(struct inode *inode,
 					!!stats_req->cfg_param[2] ||
 					!!stats_req->cfg_param[3];
 
-	ret = ath12k_debugfs_htt_stats_req(ar);
+	ret = ath12k_debugfs_htt_stats_req(ar, stats_req);
 	if (ret < 0)
 		goto out;
 
+	ar->debug.htt_stats.open = true;
 	file->private_data = stats_req;
 
 	wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
@@ -6328,7 +6320,6 @@ static int ath12k_open_htt_stats(struct inode *inode,
 	return 0;
 out:
 	kfree(stats_req);
-	ar->debug.htt_stats.stats_req = NULL;
 err_unlock:
 	wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
 
@@ -6342,7 +6333,7 @@ static int ath12k_release_htt_stats(struct inode *inode,
 
 	wiphy_lock(ath12k_ar_to_hw(ar)->wiphy);
 	kfree(file->private_data);
-	ar->debug.htt_stats.stats_req = NULL;
+	ar->debug.htt_stats.open = false;
 	wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
 
 	return 0;
