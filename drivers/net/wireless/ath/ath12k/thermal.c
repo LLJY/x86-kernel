@@ -121,6 +121,7 @@ ath12k_thermal_set_cur_throttle_state(struct thermal_cooling_device *cdev,
 				      unsigned long throttle_state)
 {
 	struct ath12k *ar = cdev->devdata;
+	int ret;
 
 	if (throttle_state > ATH12K_THERMAL_THROTTLE_MAX)
 		return -EINVAL;
@@ -128,16 +129,19 @@ ath12k_thermal_set_cur_throttle_state(struct thermal_cooling_device *cdev,
 	if (test_bit(ATH12K_FLAG_RESUME_BLOCKED, &ar->ab->dev_flags))
 		return -EAGAIN;
 
-	scoped_guard(mutex, &ar->thermal.lock) {
-		if (ar->thermal.throttle_state == throttle_state)
-			return 0;
-		ar->thermal.throttle_state = throttle_state;
-	}
+	guard(mutex)(&ar->thermal.lock);
+	if (ar->thermal.throttle_state == throttle_state)
+		return 0;
 
 	if (throttle_state == 0)
-		return ath12k_thermal_throttling_config_default(ar);
+		ret = ath12k_thermal_throttling_config_default(ar);
+	else
+		ret = ath12k_thermal_set_throttling(ar, throttle_state);
 
-	return ath12k_thermal_set_throttling(ar, throttle_state);
+	if (!ret)
+		ar->thermal.throttle_state = throttle_state;
+
+	return ret;
 }
 
 static const struct thermal_cooling_device_ops ath12k_thermal_ops = {

@@ -10069,7 +10069,13 @@ static int ath12k_mac_start(struct ath12k *ar)
 		}
 	}
 
-	ret = ath12k_thermal_throttling_config_default(ar);
+	/* Firmware restart loses the last successfully applied cooling state. */
+	scoped_guard(mutex, &ar->thermal.lock) {
+		if (ar->thermal.throttle_state)
+			ret = ath12k_thermal_set_throttling(ar, ar->thermal.throttle_state);
+		else
+			ret = ath12k_thermal_throttling_config_default(ar);
+	}
 	if (ret) {
 		ath12k_err(ab, "failed to set thermal throttle: %d\n", ret);
 		goto err;
