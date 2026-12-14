@@ -1665,6 +1665,7 @@ void ath12k_core_halt(struct ath12k *ar)
 {
 	struct list_head *pos, *n;
 	struct ath12k_base *ab = ar->ab;
+	struct ath12k_link_vif *arvif;
 
 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
 
@@ -1681,6 +1682,15 @@ void ath12k_core_halt(struct ath12k *ar)
 
 	rcu_assign_pointer(ab->pdevs_active[ar->pdev_idx], NULL);
 	synchronize_rcu();
+
+	list_for_each_entry(arvif, &ar->arvifs, list) {
+		spin_lock_bh(&arvif->link_stats_lock);
+		arvif->is_up = false;
+		arvif->bmiss_monitoring = false;
+		arvif->bmiss_suspended = false;
+		spin_unlock_bh(&arvif->link_stats_lock);
+		cancel_delayed_work_sync(&arvif->connection_loss_work);
+	}
 
 	spin_lock_bh(&ar->data_lock);
 	list_for_each_safe(pos, n, &ar->arvifs)
