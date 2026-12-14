@@ -11169,13 +11169,17 @@ int ath12k_wmi_connect(struct ath12k_base *ab)
 {
 	u32 i;
 	u8 wmi_ep_count;
+	int ret;
 
 	wmi_ep_count = ab->htc.wmi_ep_count;
 	if (wmi_ep_count > ab->hw_params->max_radios)
 		return -1;
 
-	for (i = 0; i < wmi_ep_count; i++)
-		ath12k_connect_pdev_htc_service(ab, i);
+	for (i = 0; i < wmi_ep_count; i++) {
+		ret = ath12k_connect_pdev_htc_service(ab, i);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
