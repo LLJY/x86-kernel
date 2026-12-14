@@ -959,7 +959,14 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
 	ret = ath12k_hif_resume(ar->ab);
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to resume hif: %d\n", ret);
-		goto exit;
+		if (ah->state != ATH12K_HW_STATE_ON)
+			return ret;
+
+		/* MAC-only reconfiguration cannot revive a suspended transport. */
+		ret = ath12k_core_schedule_recovery(ar->ab);
+		if (ret)
+			ath12k_warn(ar->ab, "failed to schedule WoW recovery: %d\n", ret);
+		return ret;
 	}
 
 	ath12k_hif_ce_irq_enable(ar->ab);
