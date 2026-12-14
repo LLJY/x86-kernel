@@ -9,6 +9,12 @@
  *****************************************************************************/
 
 #include <acpi/acpi.h>
+#ifdef __KERNEL__
+#include <linux/dmi.h>
+#include <linux/moduleparam.h>
+#include <linux/pci.h>
+#include <linux/suspend.h>
+#endif
 #include "accommon.h"
 #include "amlcode.h"
 #include "acdispat.h"
@@ -17,6 +23,100 @@
 
 #define _COMPONENT          ACPI_DISPATCHER
 ACPI_MODULE_NAME("dscontrol")
+
+#ifdef __KERNEL__
+/* Revalidate the endpoint on each suspend. Never skip PME_Turn_Off,
+ * its acknowledgement, or the firmware's register/power cleanup.
+ */
+static bool gpp5_short_poll = true;
+module_param(gpp5_short_poll, bool, 0600);
+MODULE_PARM_DESC(gpp5_short_poll, "Bound Framework 13 AI 300 BIOS 04.02 WCN7850 link polling during s2idle");
+static bool gpp5_armed;
+static struct acpi_walk_state *gpp5_ack;
+
+static int duality_gpp5_pm(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	struct pci_dev *wifi, *port;
+
+	if (event == PM_POST_SUSPEND || event == PM_SUSPEND_PREPARE) {
+		gpp5_ack = NULL;
+		gpp5_armed = false;
+	}
+	if (event == PM_SUSPEND_PREPARE && READ_ONCE(gpp5_short_poll)) {
+		/* Resolve PCI devices before entering the noirq AML path. */
+		wifi = pci_get_domain_bus_and_slot(0, 0xc0, PCI_DEVFN(0, 0));
+		if (!wifi)
+			return NOTIFY_DONE;
+		port = pci_upstream_bridge(wifi);
+		gpp5_armed = port && port->bus->number == 0 && port->devfn == PCI_DEVFN(2, 3) &&
+			port->vendor == PCI_VENDOR_ID_AMD && port->device == 0x150b &&
+			wifi->vendor == PCI_VENDOR_ID_QCOM && wifi->device == 0x1107 &&
+			wifi->subsystem_vendor == 0x1eac && wifi->subsystem_device == 0x8000;
+		pci_dev_put(wifi);
+	}
+	return NOTIFY_DONE;
+}
+
+static int __init duality_gpp5_init(void)
+{
+	if (dmi_match(DMI_SYS_VENDOR, "Framework") &&
+	    dmi_match(DMI_BOARD_NAME, "FRANMGCP09") &&
+	    dmi_match(DMI_BIOS_VERSION, "04.02"))
+		pm_notifier(duality_gpp5_pm, 0);
+	return 0;
+}
+late_initcall(duality_gpp5_init);
+
+/* SSDT15: M402(0, 2, 3) is serialized. Use only existing AML reads. */
+static void duality_gpp5(struct acpi_walk_state *ws, u8 *predicate,
+			 bool finished)
+{
+	static const u8 target[] = { 0, 2, 3 };
+	union acpi_operand_object *obj;
+	ptrdiff_t offset;
+	u32 local[7];
+	unsigned int i;
+
+	if (!gpp5_armed || pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !ws->method_node ||
+	    !ACPI_COMPARE_NAMESEG(ws->method_node->name.ascii, "M402"))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(target); i++) {
+		obj = ws->arguments[i].object;
+		if (!obj || obj->common.type != ACPI_TYPE_INTEGER ||
+		    obj->integer.value != target[i])
+			return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(local); i++) {
+		obj = ws->local_variables[i].object;
+		local[i] = obj && obj->common.type == ACPI_TYPE_INTEGER ?
+			   (u32)obj->integer.value : U32_MAX;
+	}
+
+	offset = predicate - ws->parser_state.aml_start;
+
+	if (offset == 0xb6) {
+		/* ACK may arrive during polling. Reject exhausted budgets. */
+		gpp5_ack = finished && local[3] == 0x130708 &&
+			    !(local[1] & BIT(10)) && local[5] > 0 &&
+			    local[5] <= 20202 ? ws : NULL;
+	} else if (!finished && offset == 0x12b && gpp5_ack == ws &&
+		   local[6] == 0x11244294 && local[3] == 0x20212210 &&
+		   local[5] == 20202) {
+		gpp5_armed = false;
+		gpp5_ack = NULL;
+		/* Retain the original first 746 iterations through the next
+		 * 1024-count maintenance boundary, including its final read.
+		 */
+		obj = acpi_ut_create_integer_object(20202 % 1024);
+		if (obj) {
+			acpi_ds_store_object_to_local(ACPI_REFCLASS_LOCAL, 5, obj, ws);
+			acpi_ut_remove_reference(obj);
+		}
+	}
+}
+#endif
 
 /*******************************************************************************
  *
@@ -83,6 +183,12 @@ acpi_ds_exec_begin_control_op(struct acpi_walk_state *walk_state,
 		    walk_state->parser_state.aml - 1;
 		control_state->control.package_end =
 		    walk_state->parser_state.pkg_end;
+#ifdef __KERNEL__
+		/* Additional iterations break above, before the allocation. */
+		if (op->common.aml_opcode == AML_WHILE_OP)
+			duality_gpp5(walk_state,
+				     control_state->control.aml_predicate_start, false);
+#endif
 		control_state->control.opcode = op->common.aml_opcode;
 		control_state->control.loop_timeout = acpi_os_get_timer() +
 		    ((u64)acpi_gbl_max_loop_iterations * ACPI_100NSEC_PER_SEC);
@@ -197,6 +303,11 @@ acpi_ds_exec_end_control_op(struct acpi_walk_state *walk_state,
 		}
 
 		/* Predicate was false, terminate this while loop */
+
+#ifdef __KERNEL__
+		duality_gpp5(walk_state,
+			     control_state->control.aml_predicate_start, true);
+#endif
 
 		ACPI_DEBUG_PRINT((ACPI_DB_DISPATCH,
 				  "[WHILE_OP] termination! Op=%p\n", op));
