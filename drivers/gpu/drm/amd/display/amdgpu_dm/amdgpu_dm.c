@@ -77,6 +77,7 @@
 #include "ivsrcid/ivsrcid_vislands30.h"
 
 #include <linux/backlight.h>
+#include <linux/dmi.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/types.h>
@@ -1845,6 +1846,44 @@ static void amdgpu_dm_dump_links_and_sinks(struct amdgpu_device *adev)
 	}
 }
 
+static bool edp_overlap = true;
+module_param(edp_overlap, bool, 0600);
+MODULE_PARM_DESC(edp_overlap, "Overlap fixed CSOT panel readiness with Framework 13 AI 300 s2idle resume");
+
+/* KWin blanked the fixed panel before sleep. Power it up now, but keep
+ * the existing sink: rebuilding it would issue a CEC AUX probe before HPD.
+ * Link enable still waits for HPD, as does any earlier AUX transfer.
+ */
+static bool duality_start_panel(struct amdgpu_display_manager *dm,
+				struct amdgpu_dm_connector *aconnector)
+{
+	struct dc_link *link = aconnector->dc_link;
+	struct dc_sink *sink = link->local_sink;
+	struct drm_crtc_state *cs;
+	struct drm_crtc *crtc;
+	int i;
+
+	if (link->connector_signal != SIGNAL_TYPE_EDP ||
+	    link->ep_type != DISPLAY_ENDPOINT_PHY || !sink ||
+	    sink != aconnector->dc_sink || aconnector->base.force ||
+	    aconnector->base.status != connector_status_connected ||
+	    sink->edid_caps.manufacturer_id != 0x770e ||
+	    sink->edid_caps.product_id != 0x1322 ||
+	    link->dpcd_sink_ext_caps.bits.oled || link->panel_config.pps.extra_t3_ms ||
+	    dm->dc->config.allow_edp_hotplug_detection || dm->dc->config.imac5K_support ||
+	    dm->dc->config.edp_no_power_sequencing || !dm->cached_state ||
+	    !dmi_match(DMI_BOARD_NAME, "FRANMGCP09"))
+		return false;
+
+	for_each_new_crtc_in_state(dm->cached_state, crtc, cs, i)
+		if (cs->active || cs->plane_mask)
+			return false;
+
+	link->dc->hwss.edp_power_control(link, true);
+	WRITE_ONCE(link->edp_resume_wait_pending, true);
+	return true;
+}
+
 static int dm_resume(struct amdgpu_ip_block *ip_block)
 {
 	struct amdgpu_device *adev = ip_block->adev;
@@ -1858,6 +1897,7 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 	struct dc_state *dc_state;
 	int i, r, j;
 	struct dc_commit_streams_params commit_params = {};
+	bool overlap = adev->in_s0ix && adev->pdev->device == 0x150e && READ_ONCE(edp_overlap);
 
 	if (dm->dc->caps.ips_support) {
 		if (!amdgpu_in_reset(adev))
@@ -2016,6 +2056,10 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 			continue;
 
 		guard(mutex)(&aconnector->hpd_lock);
+		if (overlap && duality_start_panel(dm, aconnector)) {
+			overlap = false;
+			continue;
+		}
 		if (!dc_link_detect_connection_type(aconnector->dc_link, &new_connection_type))
 			drm_err(adev_to_drm(adev), "KMS: Failed to detect connector\n");
 

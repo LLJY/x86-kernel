@@ -817,6 +817,8 @@ void dce110_edp_wait_for_hpd_ready(
 	/* ensure that the panel is detected */
 	if (!edp_hpd_high)
 		DC_LOG_DC("%s: wait timed out!\n", __func__);
+	else if (READ_ONCE(link->edp_resume_wait_pending))
+		WRITE_ONCE(link->edp_resume_wait_pending, false);
 }
 
 void dce110_edp_power_control(
@@ -863,6 +865,8 @@ void dce110_edp_power_control(
 				time_since_edp_poweron_ms);
 
 		/* Send VBIOS command to prompt eDP panel power */
+		if (!power_up)
+			WRITE_ONCE(link->edp_resume_wait_pending, false);
 		if (power_up) {
 			/* edp requires a min of 500ms from LCDVDD off to on */
 			unsigned long long remaining_min_edp_poweroff_time_ms = 500;

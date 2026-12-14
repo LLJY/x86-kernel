@@ -419,10 +419,28 @@ bool link_query_ddc_data(
 	return success;
 }
 
+/* An AUX client can beat the first post-resume modeset. Never send an
+ * early request to a retained panel while its supply is stabilizing.
+ */
+static bool edp_resume_aux_ready(struct dc_link *link)
+{
+	if (likely(!READ_ONCE(link->edp_resume_wait_pending)))
+		return true;
+	if (in_atomic() || irqs_disabled())
+		return false;
+	link->dc->hwss.edp_wait_for_hpd_ready(link, true);
+	return !READ_ONCE(link->edp_resume_wait_pending);
+}
+
 int link_aux_transfer_raw(struct ddc_service *ddc,
 		struct aux_payload *payload,
 		enum aux_return_code_type *operation_result)
 {
+	if (!edp_resume_aux_ready(ddc->link)) {
+		*operation_result = AUX_RET_ERROR_HPD_DISCON;
+		return -1;
+	}
+
 	if (ddc->ctx->dc->config.dp_connector_no_native_i2c && ddc->link->no_ddc_pin) {
 		/* Check whether aux to be processed via dmub or dcn directly */
 		if (ddc->ctx->dc->debug.enable_dmub_aux_for_legacy_ddc) {
@@ -519,7 +537,8 @@ bool link_query_fixed_vs_pe_retimer(struct ddc_service *ddc, uint8_t *data, uint
 bool link_aux_transfer_with_retries_no_mutex(struct ddc_service *ddc,
 		struct aux_payload *payload)
 {
-	return dce_aux_transfer_with_retries(ddc, payload);
+	return edp_resume_aux_ready(ddc->link) &&
+		dce_aux_transfer_with_retries(ddc, payload);
 }
 
 

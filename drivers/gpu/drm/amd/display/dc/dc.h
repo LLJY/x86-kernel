@@ -1843,6 +1843,7 @@ struct dc_scratch_space {
 	bool skip_fallback_on_link_loss;
 
 	bool edp_sink_present;
+	bool edp_resume_wait_pending;
 
 	struct dp_trace dp_trace;
 	volatile bool is_link_locked;
