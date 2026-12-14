@@ -1000,6 +1000,8 @@ static void ath12k_dp_cc_cleanup(struct ath12k_base *ab)
 	struct ath12k *ar;
 	int i, j;
 
+	ath12k_dp_rx_refill_stop(dp);
+
 	if (!dp->spt_info)
 		return;
 

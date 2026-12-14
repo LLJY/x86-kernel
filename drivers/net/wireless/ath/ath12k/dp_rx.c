@@ -21,6 +21,7 @@
 #define ATH12K_2GHZ_MAX_CHAN_NUM 14
 #define ATH12K_5GHZ_MIN_CHAN_NUM 36
 #define ATH12K_5GHZ_MAX_CHAN_NUM 177
+#define ATH12K_RX_REFILL_RETRY_MS 100
 
 static int ath12k_dp_rx_tid_delete_handler(struct ath12k_base *ab,
 					   struct ath12k_dp_rx_tid_rxq *rx_tid);
@@ -85,35 +86,43 @@ int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp,
 	struct ath12k_rx_desc_info *rx_desc;
 	enum hal_rx_buf_return_buf_manager mgr = dp->hal->hal_params->rx_buf_rbm;
 
-	req_entries = min(req_entries, rx_ring->bufs_max);
-
 	srng = &dp->hal->srng_list[rx_ring->refill_buf_ring.ring_id];
 
 	spin_lock_bh(&srng->lock);
 
+	if (!dp->rx_refill_enabled) {
+		req_entries = 0;
+		num_remain = 0;
+		goto unlock;
+	}
+
 	ath12k_hal_srng_access_begin(ab, srng);
 
 	num_free = ath12k_hal_srng_src_num_free(ab, srng, true);
+	req_entries = clamp(req_entries, 0, rx_ring->bufs_max);
+	req_entries += min(dp->rx_refill_deficit,
+			   rx_ring->bufs_max - req_entries);
 	if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
 		req_entries = num_free;
 
 	req_entries = min(num_free, req_entries);
 	num_remain = req_entries;
 
-	if (!num_remain)
-		goto out;
-
-	/* Get the descriptor from free list */
-	if (list_empty(used_list)) {
-		spin_lock_bh(&dp->rx_desc_lock);
-		req_entries = ath12k_dp_list_cut_nodes(used_list,
-						       &dp->rx_desc_free_list,
-						       num_remain);
-		spin_unlock_bh(&dp->rx_desc_lock);
-		num_remain = req_entries;
-	}
-
 	while (num_remain > 0) {
+		if (list_empty(used_list)) {
+			spin_lock_bh(&dp->rx_desc_lock);
+			ath12k_dp_list_cut_nodes(used_list,
+						&dp->rx_desc_free_list,
+						num_remain);
+			spin_unlock_bh(&dp->rx_desc_lock);
+		}
+
+		rx_desc = list_first_entry_or_null(used_list,
+						   struct ath12k_rx_desc_info,
+						   list);
+		if (!rx_desc)
+			break;
+
 		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
 				    DP_RX_BUFFER_ALIGN_SIZE);
 		if (!skb)
@@ -132,19 +141,13 @@ int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp,
 		if (dma_mapping_error(dp->dev, paddr))
 			goto fail_free_skb;
 
-		rx_desc = list_first_entry_or_null(used_list,
-						   struct ath12k_rx_desc_info,
-						   list);
-		if (!rx_desc)
-			goto fail_dma_unmap;
-
-		rx_desc->skb = skb;
 		cookie = rx_desc->cookie;
 
 		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
 		if (!desc)
 			goto fail_dma_unmap;
 
+		rx_desc->skb = skb;
 		list_del(&rx_desc->list);
 		ATH12K_SKB_RXCB(skb)->paddr = paddr;
 
@@ -164,6 +167,11 @@ fail_free_skb:
 out:
 	ath12k_hal_srng_access_end(ab, srng);
 
+	dp->rx_refill_deficit = num_remain;
+	if (num_remain)
+		queue_delayed_work(system_dfl_wq, &dp->rx_refill_work,
+				   msecs_to_jiffies(ATH12K_RX_REFILL_RETRY_MS));
+unlock:
 	if (!list_empty(used_list))
 		ath12k_dp_rx_enqueue_free(dp, used_list);
 
@@ -172,6 +180,31 @@ out:
 	return req_entries - num_remain;
 }
 EXPORT_SYMBOL(ath12k_dp_rx_bufs_replenish);
+
+static void ath12k_dp_rx_refill_work(struct work_struct *work)
+{
+	struct ath12k_dp *dp = container_of(work, struct ath12k_dp,
+					  rx_refill_work.work);
+	LIST_HEAD(list);
+
+	ath12k_dp_rx_bufs_replenish(dp, &dp->rx_refill_buf_ring, &list, 0);
+}
+
+void ath12k_dp_rx_refill_stop(struct ath12k_dp *dp)
+{
+	struct hal_srng *srng;
+
+	if (!READ_ONCE(dp->rx_refill_enabled))
+		return;
+
+	srng = &dp->hal->srng_list[dp->rx_refill_buf_ring.refill_buf_ring.ring_id];
+	spin_lock_bh(&srng->lock);
+	WRITE_ONCE(dp->rx_refill_enabled, false);
+	dp->rx_refill_deficit = 0;
+	spin_unlock_bh(&srng->lock);
+
+	cancel_delayed_work_sync(&dp->rx_refill_work);
+}
 
 static int ath12k_dp_rxdma_mon_buf_ring_free(struct ath12k_base *ab,
 					     struct dp_rxdma_mon_ring *rx_ring)
@@ -236,12 +269,17 @@ static int ath12k_dp_rxdma_mon_ring_buf_setup(struct ath12k_base *ab,
 static int ath12k_dp_rxdma_ring_buf_setup(struct ath12k_base *ab,
 					  struct dp_rxdma_ring *rx_ring)
 {
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+	struct hal_srng *srng;
 	LIST_HEAD(list);
 
-	rx_ring->bufs_max = rx_ring->refill_buf_ring.size /
-			ath12k_hal_srng_get_entrysize(ab, HAL_RXDMA_BUF);
+	srng = &dp->hal->srng_list[rx_ring->refill_buf_ring.ring_id];
+	rx_ring->bufs_max = srng->num_entries - 1;
+	INIT_DELAYED_WORK(&dp->rx_refill_work, ath12k_dp_rx_refill_work);
+	dp->rx_refill_deficit = 0;
+	WRITE_ONCE(dp->rx_refill_enabled, true);
 
-	ath12k_dp_rx_bufs_replenish(ath12k_ab_to_dp(ab), rx_ring, &list, 0);
+	ath12k_dp_rx_bufs_replenish(dp, rx_ring, &list, 0);
 
 	return 0;
 }
@@ -1577,6 +1615,7 @@ void ath12k_dp_rx_free(struct ath12k_base *ab)
 	struct dp_srng *srng;
 	int i;
 
+	ath12k_dp_rx_refill_stop(dp);
 	ath12k_dp_srng_cleanup(ab, &dp->rx_refill_buf_ring.refill_buf_ring);
 
 	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {

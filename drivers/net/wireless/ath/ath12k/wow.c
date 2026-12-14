@@ -858,6 +858,21 @@ static int ath12k_wow_set_keepalive(struct ath12k *ar,
 	return 0;
 }
 
+/* WoWLAN retains the RX ring. Resume any outstanding refill before IRQs
+ * can consume more buffers, including on failed suspend.
+ */
+static void ath12k_wow_resume_rx(struct ath12k_base *ab)
+{
+	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+
+	if (dp->rx_refill_enabled && enable_delayed_work(&dp->rx_refill_work) &&
+	    dp->rx_refill_deficit)
+		queue_delayed_work(system_dfl_wq, &dp->rx_refill_work, 0);
+
+	ath12k_hif_ce_irq_enable(ab);
+	ath12k_hif_irq_enable(ab);
+}
+
 int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan)
 {
@@ -917,6 +932,8 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 
 	ath12k_hif_irq_disable(ar->ab);
 	ath12k_hif_ce_irq_disable(ar->ab);
+	if (ar->ab->dp->rx_refill_enabled)
+		disable_delayed_work_sync(&ar->ab->dp->rx_refill_work);
 
 	ret = ath12k_hif_suspend(ar->ab);
 	if (ret) {
@@ -927,6 +944,7 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 	goto exit;
 
 wakeup:
+	ath12k_wow_resume_rx(ar->ab);
 	ath12k_wow_wakeup(ar);
 
 cleanup:
@@ -969,8 +987,7 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
 		return ret;
 	}
 
-	ath12k_hif_ce_irq_enable(ar->ab);
-	ath12k_hif_irq_enable(ar->ab);
+	ath12k_wow_resume_rx(ar->ab);
 
 	ret = ath12k_wow_wakeup(ar);
 	if (ret) {

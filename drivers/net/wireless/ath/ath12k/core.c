@@ -218,6 +218,7 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
+	ath12k_dp_rx_refill_stop(ath12k_ab_to_dp(ab));
 
 	ath12k_hif_power_down(ab, true);
 
@@ -291,6 +292,7 @@ fail:
 	disable_work(&ab->reset_work);
 	disable_work_sync(&ab->restart_work);
 	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	ath12k_dp_rx_refill_stop(ath12k_ab_to_dp(ab));
 	ath12k_hif_power_down(ab, false);
 	ath12k_err(ab, "deferred resume failed: %d; radio offline until reboot\n", ret);
 done:
@@ -1974,6 +1976,7 @@ static void ath12k_core_reset(struct work_struct *work)
 
 	ath12k_hif_irq_disable(ab);
 	ath12k_hif_ce_irq_disable(ab);
+	ath12k_dp_rx_refill_stop(ath12k_ab_to_dp(ab));
 
 	ath12k_hif_power_down(ab, false);
 

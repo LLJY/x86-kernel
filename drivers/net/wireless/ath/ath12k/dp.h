@@ -12,6 +12,7 @@
 #include "dp_htt.h"
 #include "dp_cmn.h"
 #include <linux/rhashtable.h>
+#include <linux/workqueue.h>
 
 #define MAX_RXDMA_PER_PDEV     2
 
@@ -519,6 +520,10 @@ struct ath12k_dp {
 	spinlock_t tx_desc_lock[ATH12K_HW_MAX_QUEUES];
 
 	struct dp_rxdma_ring rx_refill_buf_ring;
+	struct delayed_work rx_refill_work;
+	/* Protected by the RX refill SRNG lock */
+	int rx_refill_deficit;
+	bool rx_refill_enabled;
 	struct dp_srng rx_mac_buf_ring[MAX_RXDMA_PER_PDEV];
 	struct dp_srng rxdma_err_dst_ring[MAX_RXDMA_PER_PDEV];
 	struct dp_rxdma_mon_ring rxdma_mon_buf_ring;
