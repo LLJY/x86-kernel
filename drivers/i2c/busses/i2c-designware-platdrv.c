@@ -208,7 +208,7 @@ static int dw_i2c_plat_probe(struct platform_device *pdev)
 
 	/* Keep IRQ handling on every other controller, including other AMD buses. */
 	if (dev->mode == DW_IC_MASTER && dw_i2c_framework_touchpad(device))
-		dev->flags |= ACCESS_POLLING;
+		dev->flags |= ACCESS_POLLING | ACCESS_POLLING_TOUCHPAD;
 
 	/* Optional interface clock */
 	dev->pclk = devm_clk_get_optional(device, "pclk");

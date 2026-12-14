@@ -33,6 +33,11 @@
 #define AMD_TIMEOUT_MAX_US	250
 #define AMD_MASTERCFG_MASK	GENMASK(15, 0)
 
+static bool adaptive_touchpad_polling = true;
+module_param(adaptive_touchpad_polling, bool, 0644);
+MODULE_PARM_DESC(adaptive_touchpad_polling,
+		 "Pace Framework touchpad payload polling by I2C wire time");
+
 static int i2c_dw_set_timings_master(struct dw_i2c_dev *dev)
 {
 	unsigned int comp_param1;
@@ -725,6 +730,25 @@ irqreturn_t i2c_dw_isr_master(struct dw_i2c_dev *dev)
 	return IRQ_HANDLED;
 }
 
+static void i2c_dw_poll_delay(unsigned int bus_hz, int outstanding)
+{
+	/* With RX_TL at zero and no pending interrupt, the RX FIFO was
+	 * empty. Budget nine clocks per queued byte, discounting one in
+	 * flight and one for FIFO service. Cap the wait for early aborts.
+	 */
+	if (bus_hz && outstanding > 3) {
+		unsigned int us = (outstanding - 2) * 9U * USEC_PER_SEC / bus_hz;
+
+		us = min(us, 180U);
+		if (us > 25) {
+			usleep_range(us - 20, us);
+			return;
+		}
+	}
+
+	usleep_range(3, 25);
+}
+
 static int i2c_dw_wait_transfer(struct dw_i2c_dev *dev)
 {
 	unsigned long timeout = dev->adapter.timeout;
@@ -734,6 +758,15 @@ static int i2c_dw_wait_transfer(struct dw_i2c_dev *dev)
 	if (!(dev->flags & ACCESS_POLLING)) {
 		ret = wait_for_completion_timeout(&dev->cmd_complete, timeout);
 	} else {
+		unsigned int bus_hz = 0;
+
+		/* Snapshot before i2c_dw_recv_len() clears I2C_M_RECV_LEN. */
+		if ((dev->flags & ACCESS_POLLING_TOUCHPAD) &&
+		    READ_ONCE(adaptive_touchpad_polling) && dev->msgs_num == 1 &&
+		    (dev->msgs[0].flags & I2C_M_RD) &&
+		    (dev->msgs[0].flags & I2C_M_RECV_LEN) && dev->msgs[0].len > 2)
+			bus_hz = dev->timings.bus_freq_hz;
+
 		timeout += jiffies;
 		do {
 			ret = try_wait_for_completion(&dev->cmd_complete);
@@ -744,8 +777,7 @@ static int i2c_dw_wait_transfer(struct dw_i2c_dev *dev)
 			if (stat)
 				i2c_dw_process_transfer(dev, stat);
 			else
-				/* Try save some power */
-				usleep_range(3, 25);
+				i2c_dw_poll_delay(bus_hz, dev->rx_outstanding);
 		} while (time_before(jiffies, timeout));
 	}
 
