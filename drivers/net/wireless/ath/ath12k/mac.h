@@ -183,6 +183,8 @@ int ath12k_mac_wait_tx_complete(struct ath12k *ar);
 void ath12k_mac_handle_beacon(struct ath12k *ar, struct sk_buff *skb);
 void ath12k_mac_handle_beacon_miss(struct ath12k *ar,
 				   struct ath12k_link_vif *arvif);
+void ath12k_mac_bmiss_suspend(struct ath12k *ar);
+void ath12k_mac_bmiss_resume(struct ath12k *ar);
 int ath12k_mac_vif_set_keepalive(struct ath12k_link_vif *arvif,
 				 enum wmi_sta_keepalive_method method,
 				 u32 interval);

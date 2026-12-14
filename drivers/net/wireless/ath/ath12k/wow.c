@@ -882,6 +882,8 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
 
 	lockdep_assert_wiphy(hw->wiphy);
 
+	ath12k_mac_bmiss_suspend(ar);
+
 	ret =  ath12k_wow_cleanup(ar);
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to clear wow wakeup events: %d\n",
@@ -951,6 +953,8 @@ cleanup:
 	ath12k_wow_cleanup(ar);
 
 exit:
+	if (ret)
+		ath12k_mac_bmiss_resume(ar);
 	return ret ? 1 : 0;
 }
 EXPORT_SYMBOL(ath12k_wow_op_suspend);
@@ -1021,6 +1025,8 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
 		ath12k_warn(ar->ab, "failed to disable wow keepalive: %d\n", ret);
 		goto exit;
 	}
+
+	ath12k_mac_bmiss_resume(ar);
 
 exit:
 	if (ret) {

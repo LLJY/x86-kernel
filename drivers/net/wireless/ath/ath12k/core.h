@@ -349,7 +349,11 @@ struct ath12k_link_vif {
 	struct ath12k_vif *ahvif;
 	struct ath12k_rekey_data rekey_data;
 	struct ath12k_link_stats link_stats;
-	spinlock_t link_stats_lock; /* Protects updates to link_stats */
+	/* Serialize beacon recovery with connection-loss work rearming. */
+	u64 bmiss_rx_packets;
+	bool bmiss_monitoring;
+	bool bmiss_suspended;
+	spinlock_t link_stats_lock; /* Protects link_stats and bmiss state */
 
 	u8 current_cntdown_counter;
 

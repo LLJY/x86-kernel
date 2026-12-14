@@ -1960,21 +1960,109 @@ static void ath12k_control_beaconing(struct ath12k_link_vif *arvif,
 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac vdev %d up\n", arvif->vdev_id);
 }
 
+/* Interface RX counts delivered data, not beacons or our own probe TX.
+ * With MLO, traffic on another link would hide a lost link.
+ */
+static bool ath12k_bmiss_monitor_rx(struct ath12k_link_vif *arvif)
+{
+	struct ieee80211_vif *vif = arvif->ahvif->vif;
+
+	return arvif->ar->ab->hw_rev == ATH12K_HW_WCN7850_HW20 &&
+	       vif->type == NL80211_IFTYPE_STATION && !vif->p2p &&
+	       !ieee80211_vif_is_mld(vif);
+}
+
+static u64 ath12k_bmiss_rx_packets(struct ieee80211_vif *vif)
+{
+	struct rtnl_link_stats64 stats;
+
+	return dev_get_stats(ieee80211_vif_to_wdev(vif)->netdev, &stats)->rx_packets;
+}
+
+static void ath12k_bmiss_arm(struct ath12k_link_vif *arvif)
+{
+	struct delayed_work *work = &arvif->connection_loss_work;
+
+	lockdep_assert_held(&arvif->link_stats_lock);
+	if (arvif->bmiss_suspended)
+		return;
+
+	/* mac80211 rejects rearming while quiescing, including suspend abort. */
+	if (ath12k_bmiss_monitor_rx(arvif))
+		queue_delayed_work(arvif->ar->ab->workqueue, work,
+				   ATH12K_CONNECTION_LOSS_HZ);
+	else
+		ieee80211_queue_delayed_work(ath12k_ar_to_hw(arvif->ar), work,
+					     ATH12K_CONNECTION_LOSS_HZ);
+}
+
+void ath12k_mac_bmiss_suspend(struct ath12k *ar)
+{
+	struct ath12k_link_vif *arvif;
+
+	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+
+	list_for_each_entry(arvif, &ar->arvifs, list) {
+		if (!ath12k_bmiss_monitor_rx(arvif))
+			continue;
+
+		spin_lock_bh(&arvif->link_stats_lock);
+		arvif->bmiss_suspended = true;
+		spin_unlock_bh(&arvif->link_stats_lock);
+		cancel_delayed_work_sync(&arvif->connection_loss_work);
+	}
+}
+
+void ath12k_mac_bmiss_resume(struct ath12k *ar)
+{
+	struct ath12k_link_vif *arvif;
+
+	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+
+	list_for_each_entry(arvif, &ar->arvifs, list) {
+		if (!ath12k_bmiss_monitor_rx(arvif))
+			continue;
+
+		spin_lock_bh(&arvif->link_stats_lock);
+		arvif->bmiss_suspended = false;
+		if (arvif->is_up && arvif->bmiss_monitoring) {
+			arvif->bmiss_rx_packets = ath12k_bmiss_rx_packets(arvif->ahvif->vif);
+			ath12k_bmiss_arm(arvif);
+		}
+		spin_unlock_bh(&arvif->link_stats_lock);
+	}
+}
+
 static void ath12k_mac_handle_beacon_iter(void *data, u8 *mac,
 					  struct ieee80211_vif *vif)
 {
 	struct sk_buff *skb = data;
 	struct ieee80211_mgmt *mgmt = (void *)skb->data;
 	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
-	struct ath12k_link_vif *arvif = &ahvif->deflink;
+	struct ieee80211_bss_conf *link_conf;
+	struct ath12k_link_vif *arvif;
+	u8 link_id;
 
-	if (vif->type != NL80211_IFTYPE_STATION || !arvif->is_created)
+	if (vif->type != NL80211_IFTYPE_STATION)
 		return;
 
-	if (!ether_addr_equal(mgmt->bssid, vif->bss_conf.bssid))
-		return;
+	guard(rcu)();
+	for (link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++) {
+		arvif = rcu_dereference(ahvif->link[link_id]);
+		link_conf = rcu_dereference(vif->link_conf[link_id]);
+		if (!arvif || !arvif->is_created || !link_conf ||
+		    !ether_addr_equal(mgmt->bssid, link_conf->bssid))
+			continue;
 
-	cancel_delayed_work(&arvif->connection_loss_work);
+		spin_lock_bh(&arvif->link_stats_lock);
+		if (arvif->bmiss_monitoring) {
+			arvif->bmiss_monitoring = false;
+			ath12k_info(arvif->ar->ab, "bmiss vdev %u beacon recovered\n",
+				    arvif->vdev_id);
+		}
+		cancel_delayed_work(&arvif->connection_loss_work);
+		spin_unlock_bh(&arvif->link_stats_lock);
+	}
 }
 
 void ath12k_mac_handle_beacon(struct ath12k *ar, struct sk_buff *skb)
@@ -1988,7 +2076,6 @@ void ath12k_mac_handle_beacon(struct ath12k *ar, struct sk_buff *skb)
 void ath12k_mac_handle_beacon_miss(struct ath12k *ar,
 				   struct ath12k_link_vif *arvif)
 {
-	struct ieee80211_hw *hw = ath12k_ar_to_hw(ar);
 	struct ieee80211_vif *vif = ath12k_ahvif_to_vif(arvif->ahvif);
 
 	if (!(arvif->is_created && arvif->is_up))
@@ -1996,13 +2083,18 @@ void ath12k_mac_handle_beacon_miss(struct ath12k *ar,
 
 	ieee80211_beacon_loss(vif);
 
-	/* Firmware doesn't report beacon loss events repeatedly. If AP probe
-	 * (done by mac80211) succeeds but beacons do not resume then it
-	 * doesn't make sense to continue operation. Queue connection loss work
-	 * which can be cancelled when beacon is received.
+	/* Firmware may only report the first miss. Duplicate reports must
+	 * not reset the RX baseline or postpone the existing deadline.
 	 */
-	ieee80211_queue_delayed_work(hw, &arvif->connection_loss_work,
-				     ATH12K_CONNECTION_LOSS_HZ);
+	spin_lock_bh(&arvif->link_stats_lock);
+	if (arvif->is_up && !arvif->bmiss_monitoring) {
+		if (ath12k_bmiss_monitor_rx(arvif)) {
+			arvif->bmiss_rx_packets = ath12k_bmiss_rx_packets(vif);
+			arvif->bmiss_monitoring = true;
+		}
+		ath12k_bmiss_arm(arvif);
+	}
+	spin_unlock_bh(&arvif->link_stats_lock);
 }
 
 static void ath12k_mac_vif_sta_connection_loss_work(struct work_struct *work)
@@ -2010,9 +2102,32 @@ static void ath12k_mac_vif_sta_connection_loss_work(struct work_struct *work)
 	struct ath12k_link_vif *arvif = container_of(work, struct ath12k_link_vif,
 						     connection_loss_work.work);
 	struct ieee80211_vif *vif = arvif->ahvif->vif;
+	struct ath12k *ar = arvif->ar;
+	u64 rx;
 
-	if (!arvif->is_up)
+	guard(spinlock_bh)(&arvif->link_stats_lock);
+	if (!arvif->is_up || arvif->bmiss_suspended)
 		return;
+
+	if (ath12k_bmiss_monitor_rx(arvif)) {
+		/* A beacon can cancel the watch after this work was dequeued. */
+		if (!arvif->bmiss_monitoring ||
+		    delayed_work_pending(&arvif->connection_loss_work))
+			return;
+
+		rx = ath12k_bmiss_rx_packets(vif);
+		if (rx > arvif->bmiss_rx_packets) {
+			ath12k_info(ar->ab, "bmiss vdev %u deferring loss: %llu RX packets\n",
+				    arvif->vdev_id, rx - arvif->bmiss_rx_packets);
+			arvif->bmiss_rx_packets = rx;
+			ath12k_bmiss_arm(arvif);
+			return;
+		}
+
+		arvif->bmiss_monitoring = false;
+		ath12k_info(ar->ab, "bmiss vdev %u watchdog expired: no RX progress\n",
+			    arvif->vdev_id);
+	}
 
 	ieee80211_connection_loss(vif);
 }
@@ -4243,11 +4358,13 @@ static void ath12k_bss_disassoc(struct ath12k *ar,
 		ath12k_warn(ar->ab, "failed to down vdev %i: %d\n",
 			    arvif->vdev_id, ret);
 
+	spin_lock_bh(&arvif->link_stats_lock);
 	arvif->is_up = false;
+	arvif->bmiss_monitoring = false;
+	cancel_delayed_work(&arvif->connection_loss_work);
+	spin_unlock_bh(&arvif->link_stats_lock);
 
 	memset(&arvif->rekey_data, 0, sizeof(arvif->rekey_data));
-
-	cancel_delayed_work(&arvif->connection_loss_work);
 }
 
 static u32 ath12k_mac_get_rate_hw_value(int bitrate)
@@ -4381,6 +4498,8 @@ static void ath12k_mac_init_arvif(struct ath12k_vif *ahvif,
 
 	/* Protects the datapath stats update on a per link basis */
 	spin_lock_init(&arvif->link_stats_lock);
+	arvif->bmiss_monitoring = false;
+	arvif->bmiss_suspended = false;
 
 	INIT_LIST_HEAD(&arvif->list);
 	INIT_DELAYED_WORK(&arvif->connection_loss_work,
@@ -4424,6 +4543,10 @@ static void ath12k_mac_remove_link_interface(struct ieee80211_hw *hw,
 
 	lockdep_assert_wiphy(ah->hw->wiphy);
 
+	spin_lock_bh(&arvif->link_stats_lock);
+	arvif->bmiss_monitoring = false;
+	arvif->bmiss_suspended = true;
+	spin_unlock_bh(&arvif->link_stats_lock);
 	cancel_delayed_work_sync(&arvif->connection_loss_work);
 	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &arvif->bcn_tx_work);
 
