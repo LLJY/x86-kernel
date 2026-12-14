@@ -7589,11 +7589,13 @@ static int ath12k_mac_handle_link_sta_state(struct ieee80211_hw *hw,
 		if (ath12k_wmi_supports_6ghz_cc_ext(ar) &&
 		    arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA) {
 			link_conf = ath12k_mac_get_link_bss_conf(arvif);
-			reg_info = ab->reg_info[ar->pdev_idx];
 			ath12k_dbg(ab, ATH12K_DBG_MAC, "connection done, update reg rules\n");
+			spin_lock_bh(&ab->base_lock);
+			reg_info = ab->reg_info[ar->pdev_idx];
 			ath12k_hw_to_ah(hw)->regd_updated = false;
 			ath12k_reg_handle_chan_list(ab, reg_info, arvif->ahvif->vdev_type,
 						    link_conf->power_type);
+			spin_unlock_bh(&ab->base_lock);
 		}
 
 	/* IEEE80211_STA_AUTHORIZED -> IEEE80211_STA_ASSOC: station may be in removal,
@@ -11128,11 +11130,13 @@ int ath12k_mac_op_add_interface(struct ieee80211_hw *hw,
 			continue;
 
 		ab = ar->ab;
-		reg_info = ab->reg_info[ar->pdev_idx];
 		ath12k_dbg(ab, ATH12K_DBG_MAC, "interface added to change reg rules\n");
+		spin_lock_bh(&ab->base_lock);
+		reg_info = ab->reg_info[ar->pdev_idx];
 		ah->regd_updated = false;
 		ath12k_reg_handle_chan_list(ab, reg_info, ahvif->vdev_type,
 					    IEEE80211_REG_UNSET_AP);
+		spin_unlock_bh(&ab->base_lock);
 		break;
 	}
 
@@ -12493,8 +12497,14 @@ static void ath12k_mac_parse_tx_pwr_env(struct ath12k *ar,
 	bool psd_valid, non_psd_valid;
 	int i;
 
+	spin_lock_bh(&ab->base_lock);
 	reg_info = ab->reg_info[ar->pdev_idx];
+	if (!reg_info) {
+		spin_unlock_bh(&ab->base_lock);
+		return;
+	}
 	client_type = reg_info->client_type;
+	spin_unlock_bh(&ab->base_lock);
 
 	local_psd = &tpe->psd_local[client_type];
 	reg_psd = &tpe->psd_reg_client[client_type];

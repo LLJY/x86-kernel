@@ -1066,7 +1066,7 @@ struct ath12k_base {
 
 	const struct firmware *cal_file;
 
-	/* Below regd's are protected by ab->data_lock */
+	/* Regulatory domains and reg_info snapshots are protected by base_lock. */
 	/* This is the regd set for every radio
 	 * by the firmware during initialization
 	 */

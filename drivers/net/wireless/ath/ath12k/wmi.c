@@ -7275,14 +7275,17 @@ static int ath12k_reg_chan_list_event(struct ath12k_base *ab, struct sk_buff *sk
 	 */
 	pdev_idx = reg_info->phy_id;
 
+	spin_lock_bh(&ab->base_lock);
 	ret = ath12k_reg_validate_reg_info(ab, reg_info);
 	if (ret == ATH12K_REG_STATUS_FALLBACK) {
+		spin_unlock_bh(&ab->base_lock);
 		ath12k_warn(ab, "failed to validate reg info %d\n", ret);
 		/* firmware has successfully switches to new regd but host can not
 		 * continue, so free reginfo and fallback to old regd
 		 */
 		goto mem_free;
 	} else if (ret == ATH12K_REG_STATUS_DROP) {
+		spin_unlock_bh(&ab->base_lock);
 		/* reg info is valid but we will not store it and
 		 * not going to create new regd for it
 		 */
@@ -7302,6 +7305,7 @@ static int ath12k_reg_chan_list_event(struct ath12k_base *ab, struct sk_buff *sk
 
 	ret = ath12k_reg_handle_chan_list(ab, reg_info, WMI_VDEV_TYPE_UNSPEC,
 					  IEEE80211_REG_UNSET_AP);
+	spin_unlock_bh(&ab->base_lock);
 	if (ret) {
 		ath12k_warn(ab, "failed to handle chan list %d\n", ret);
 		goto fallback;

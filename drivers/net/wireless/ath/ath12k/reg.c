@@ -896,6 +896,8 @@ enum ath12k_reg_status ath12k_reg_validate_reg_info(struct ath12k_base *ab,
 {
 	int pdev_idx = reg_info->phy_id;
 
+	lockdep_assert_held(&ab->base_lock);
+
 	if (reg_info->status_code != REG_SET_CC_STATUS_PASS) {
 		/* In case of failure to set the requested country,
 		 * firmware retains the current regd. We print a failure info
@@ -934,14 +936,19 @@ int ath12k_reg_handle_chan_list(struct ath12k_base *ab,
 				enum ieee80211_ap_reg_power power_type)
 {
 	struct ieee80211_regdomain *regd = NULL;
-	int pdev_idx = reg_info->phy_id;
 	struct ath12k *ar;
+	int pdev_idx;
 
+	lockdep_assert_held(&ab->base_lock);
+
+	if (!reg_info)
+		return -ENOENT;
+
+	pdev_idx = reg_info->phy_id;
 	regd = ath12k_reg_build_regd(ab, reg_info, vdev_type, power_type);
 	if (!regd)
 		return -EINVAL;
 
-	spin_lock_bh(&ab->base_lock);
 	if (test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags)) {
 		/* Once mac is registered, ar is valid and all CC events from
 		 * firmware is considered to be received due to user requests
@@ -965,7 +972,6 @@ int ath12k_reg_handle_chan_list(struct ath12k_base *ab,
 		ab->default_regd[pdev_idx] = regd;
 	}
 	ab->dfs_region = reg_info->dfs_region;
-	spin_unlock_bh(&ab->base_lock);
 
 	return 0;
 }
@@ -982,6 +988,7 @@ void ath12k_reg_free(struct ath12k_base *ab)
 	int i;
 
 	mutex_lock(&ab->core_lock);
+	spin_lock_bh(&ab->base_lock);
 	for (i = 0; i < MAX_RADIOS; i++) {
 		ath12k_reg_reset_reg_info(ab->reg_info[i]);
 		kfree(ab->reg_info[i]);
@@ -994,5 +1001,6 @@ void ath12k_reg_free(struct ath12k_base *ab)
 		ab->default_regd[i] = NULL;
 		ab->new_regd[i] = NULL;
 	}
+	spin_unlock_bh(&ab->base_lock);
 	mutex_unlock(&ab->core_lock);
 }
