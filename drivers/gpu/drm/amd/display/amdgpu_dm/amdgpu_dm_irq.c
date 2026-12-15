@@ -554,6 +554,8 @@ void amdgpu_dm_irq_suspend(struct amdgpu_device *adev)
 }
 EXPORT_IF_KUNIT(amdgpu_dm_irq_suspend);
 
+static struct amdgpu_device *duality_first_vblank;
+
 void amdgpu_dm_irq_resume_early(struct amdgpu_device *adev)
 {
 	int src;
@@ -563,6 +565,8 @@ void amdgpu_dm_irq_resume_early(struct amdgpu_device *adev)
 	DM_IRQ_TABLE_LOCK(adev, irq_table_flags);
 
 	drm_dbg(adev_to_drm(adev), "DM_IRQ: early resume\n");
+	if (adev->in_s0ix)
+		WRITE_ONCE(duality_first_vblank, adev);
 
 	/* re-enable short pulse interrupts HW interrupt */
 	for (src = DC_IRQ_SOURCE_HPD1RX; src <= DC_IRQ_SOURCE_HPD6RX; src++) {
@@ -2017,6 +2021,12 @@ static void dm_crtc_high_irq_handler(struct amdgpu_device *adev,
 	 */
 	if (is_dcn || !vrr_active)
 		amdgpu_dm_crtc_handle_vblank(acrtc);
+
+	if (unlikely(READ_ONCE(duality_first_vblank) == adev) &&
+	    acrtc->dm_irq_params.active_planes &&
+	    cmpxchg(&duality_first_vblank, adev, NULL) == adev)
+		drm_info(adev_to_drm(adev), "duality-pm: first active vblank crtc=%d\n",
+			 acrtc->crtc_id);
 
 	/**
 	 * Following stuff must happen at start of vblank, for crc

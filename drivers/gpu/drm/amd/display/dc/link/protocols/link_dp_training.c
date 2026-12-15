@@ -30,6 +30,8 @@
  * ensure the integrity of our overall training procedure across different types
  * of link encoding and back end hardware.
  */
+#include <linux/ktime.h>
+
 #include "link_dp_training.h"
 #include "link_dp_training_8b_10b.h"
 #include "link_dp_training_128b_132b.h"
@@ -54,6 +56,13 @@
 #define POST_LT_ADJ_REQ_LIMIT 6
 #define POST_LT_ADJ_REQ_TIMEOUT 200
 #define LINK_TRAINING_RETRY_DELAY 50 /* ms */
+
+#include "duality_pm.h"
+
+struct duality_lt_stats {
+	s64 setup_us, phy_us, misc_us, lt_us, retry_us;
+	unsigned int attempts;
+};
 
 void dp_log_training_result(
 	struct dc_link *link,
@@ -1617,7 +1626,8 @@ enum link_training_result dp_perform_link_training(
 	return status;
 }
 
-bool perform_link_training_with_retries(
+static bool perform_link_training_attempts(
+	struct duality_lt_stats *stats,
 	const struct dc_link_settings *link_setting,
 	bool skip_video_pattern,
 	int attempts,
@@ -1635,6 +1645,7 @@ bool perform_link_training_with_retries(
 	struct dc_link_settings max_link_settings = *link_setting;
 	const struct link_hwss *link_hwss = get_link_hwss(link, &pipe_ctx->link_res);
 	int fail_count = 0;
+	ktime_t t = duality_dc_prof_start();
 	bool is_link_bw_low = false; /* link bandwidth < stream bandwidth */
 	bool is_link_bw_min = /* RBR x 1 */
 		(cur_link_settings.link_rate <= LINK_RATE_LOW) &&
@@ -1648,6 +1659,7 @@ bool perform_link_training_with_retries(
 		 * pattern in SST mode will be sent right after the link training
 		 */
 		link_hwss->setup_stream_encoder(pipe_ctx);
+	stats->setup_us = duality_dc_lap(&t);
 
 	dp_trace_set_lt_start_timestamp(link, false);
 	j = 0;
@@ -1664,6 +1676,8 @@ bool perform_link_training_with_retries(
 			signal,
 			pipe_ctx->clock_source->id,
 			&cur_link_settings);
+		stats->phy_us += duality_dc_lap(&t);
+		stats->attempts++;
 
 		if (stream->sink_patches.dppowerup_delay > 0) {
 			int delay_dp_power_up_in_ms = stream->sink_patches.dppowerup_delay;
@@ -1674,6 +1688,7 @@ bool perform_link_training_with_retries(
 		edp_set_panel_assr(link, pipe_ctx, &panel_mode, true);
 
 		dp_set_panel_mode(link, panel_mode);
+		stats->misc_us += duality_dc_lap(&t);
 
 		if (link->aux_access_disabled) {
 			dp_perform_link_training_skip_aux(link, &pipe_ctx->link_res, &cur_link_settings);
@@ -1706,6 +1721,7 @@ bool perform_link_training_with_retries(
 			}
 
 			dp_trace_lt_total_count_increment(link, false);
+			stats->lt_us += duality_dc_lap(&t);
 			dp_trace_lt_result_update(link, status, false);
 			dp_trace_set_lt_end_timestamp(link, false);
 			if (status == LINK_TRAINING_SUCCESS && !is_link_bw_low) {
@@ -1811,8 +1827,36 @@ bool perform_link_training_with_retries(
 		}
 
 		msleep(delay_between_attempts);
+		stats->retry_us += duality_dc_lap(&t);
 	}
 
 	return false;
+}
+
+bool perform_link_training_with_retries(
+	const struct dc_link_settings *link_setting,
+	bool skip_video_pattern,
+	int attempts,
+	struct pipe_ctx *pipe_ctx,
+	enum signal_type signal,
+	bool do_fallback)
+{
+	ktime_t t0 = duality_dc_prof_start();
+	struct duality_lt_stats stats = {};
+	bool ok;
+
+	ok = perform_link_training_attempts(&stats, link_setting, skip_video_pattern,
+					    attempts, pipe_ctx, signal,
+					    do_fallback);
+
+	if (t0)
+		pr_info("duality-pm: dc link_training src=%s link=%u signal=%d rate=%d lanes=%d ok=%d tries=%u setup=%lld phy=%lld panel_misc=%lld lt=%lld retry=%lld total=%lld us\n",
+			READ_ONCE(duality_dm_prof_phase),
+			pipe_ctx->stream->link->link_index, signal,
+			link_setting->link_rate, link_setting->lane_count, ok,
+			stats.attempts, stats.setup_us, stats.phy_us,
+			stats.misc_us, stats.lt_us, stats.retry_us,
+			ktime_us_delta(ktime_get(), t0));
+	return ok;
 }
 

@@ -23,10 +23,14 @@
  *
  */
 
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
+
 #include "dm_services.h"
 #include "dc.h"
 #include "dc_bios_types.h"
 #include "core_types.h"
+#include "duality_pm.h"
 #include "core_status.h"
 #include "resource.h"
 #include "dm_helpers.h"
@@ -750,6 +754,7 @@ void dce110_enable_stream(struct pipe_ctx *pipe_ctx)
 		dce110_external_encoder_control(EXTERNAL_ENCODER_CONTROL_ENABLE, link, timing);
 }
 
+
 static enum bp_result link_transmitter_control(
 		struct dc_bios *bios,
 	struct bp_transmitter_control *cntl)
@@ -772,6 +777,7 @@ void dce110_edp_wait_for_hpd_ready(
 	struct graphics_object_id connector = link->link_enc->connector;
 	bool edp_hpd_high = false;
 	uint32_t time_elapsed = 0;
+	ktime_t t = duality_dc_prof_start();
 	uint32_t timeout = power_up ?
 		PANEL_POWER_UP_TIMEOUT : PANEL_POWER_DOWN_TIMEOUT;
 
@@ -819,6 +825,13 @@ void dce110_edp_wait_for_hpd_ready(
 		DC_LOG_DC("%s: wait timed out!\n", __func__);
 	else if (READ_ONCE(link->edp_resume_wait_pending))
 		WRITE_ONCE(link->edp_resume_wait_pending, false);
+
+	if (t)
+		pr_info("duality-pm: eDP hpd wait src=%s link=%u ready=%d extra_t3=%u polls=%u %lld us\n",
+			READ_ONCE(duality_dm_prof_phase), link->link_index,
+			edp_hpd_high, link->panel_config.pps.extra_t3_ms,
+			time_elapsed / HPD_CHECK_INTERVAL,
+			duality_dc_lap(&t));
 }
 
 void dce110_edp_power_control(
@@ -829,6 +842,9 @@ void dce110_edp_power_control(
 	struct bp_transmitter_control cntl = { 0 };
 	enum bp_result bp_result;
 	uint8_t pwrseq_instance;
+	ktime_t t = duality_dc_prof_start(), lap = 0;
+	unsigned long long t12_req_ms = 0;
+	s64 t12_us = 0, lvtma_us = 0, xmit_us = 0;
 
 	DC_LOGGER_INIT(ctx);
 
@@ -889,7 +905,10 @@ void dce110_edp_power_control(
 				DC_LOG_HW_RESUME_S3(
 						"%s: remaining_min_edp_poweroff_time_ms=%llu: begin wait.\n",
 						__func__, remaining_min_edp_poweroff_time_ms);
+				t12_req_ms = remaining_min_edp_poweroff_time_ms;
+				lap = t ? ktime_get() : 0;
 				msleep((unsigned int)remaining_min_edp_poweroff_time_ms);
+				t12_us = duality_dc_lap(&lap);
 				DC_LOG_HW_RESUME_S3(
 						"%s: remaining_min_edp_poweroff_time_ms=%llu: end wait.\n",
 						__func__, remaining_min_edp_poweroff_time_ms);
@@ -902,6 +921,7 @@ void dce110_edp_power_control(
 			}
 		}
 
+		lap = t ? ktime_get() : 0;
 		DC_LOG_HW_RESUME_S3(
 				"%s: BEGIN: Panel Power action: %s\n",
 				__func__, (power_up ? "On":"Off"));
@@ -930,7 +950,9 @@ void dce110_edp_power_control(
 			}
 		}
 
+		lvtma_us = duality_dc_lap(&lap);
 		bp_result = link_transmitter_control(ctx->dc_bios, &cntl);
+		xmit_us = duality_dc_lap(&lap);
 
 		DC_LOG_HW_RESUME_S3(
 				"%s: END: Panel Power action: %s bp_result=%u\n",
@@ -938,6 +960,12 @@ void dce110_edp_power_control(
 				bp_result);
 
 		ctx->dc->link_srv->dp_trace_set_edp_power_timestamp(link, power_up);
+
+		if (t)
+			pr_info("duality-pm: eDP power src=%s link=%u up=%d t12_req=%llu ms t12=%lld lvtma=%lld xmit=%lld total=%lld us\n",
+				READ_ONCE(duality_dm_prof_phase), link->link_index,
+				power_up, t12_req_ms, t12_us, lvtma_us, xmit_us,
+				duality_dc_lap(&t));
 
 		DC_LOG_HW_RESUME_S3(
 				"%s: updated values: edp_poweroff=%llu edp_poweron=%llu\n",
@@ -982,8 +1010,16 @@ void dce110_edp_wait_for_T12(
 
 		t12_duration += link->panel_config.pps.extra_t12_ms; // Add extra T12
 
-		if (time_since_edp_poweroff_ms < t12_duration)
+		if (time_since_edp_poweroff_ms < t12_duration) {
+			ktime_t t = duality_dc_prof_start();
+
 			msleep((unsigned int)(t12_duration - time_since_edp_poweroff_ms));
+			if (t)
+				pr_info("duality-pm: eDP T12 wait src=%s link=%u req=%llu ms %lld us\n",
+					READ_ONCE(duality_dm_prof_phase), link->link_index,
+					t12_duration - time_since_edp_poweroff_ms,
+					duality_dc_lap(&t));
+		}
 	}
 }
 /*todo: cloned in stream enc, fix*/
@@ -1000,6 +1036,8 @@ void dce110_edp_backlight_control(
 	uint8_t pwrseq_instance = 0;
 	unsigned int pre_T11_delay = (link->dpcd_sink_ext_caps.bits.oled ? OLED_PRE_T11_DELAY : 0);
 	unsigned int post_T7_delay = (link->dpcd_sink_ext_caps.bits.oled ? OLED_POST_T7_DELAY : 0);
+	ktime_t t = duality_dc_prof_start(), lap = t;
+	s64 t7_us = 0, lvtma_us = 0, xmit_us = 0;
 
 	DC_LOGGER_INIT(ctx);
 
@@ -1056,6 +1094,7 @@ void dce110_edp_backlight_control(
 		pwrseq_instance = (uint8_t)link->panel_cntl->pwrseq_inst;
 	}
 
+	lap = t ? ktime_get() : 0;
 	if (cntl.action == TRANSMITTER_CONTROL_BACKLIGHT_ON) {
 		if (!link->dc->config.edp_no_power_sequencing)
 		/*
@@ -1069,6 +1108,7 @@ void dce110_edp_backlight_control(
 		else
 			DC_LOG_DC("edp_receiver_ready_T7 skipped\n");
 	}
+	t7_us = duality_dc_lap(&lap);
 
 	/* Setting link_powered_externally will bypass delays in the backlight
 	 * as they are not required if the link is being powered by a different
@@ -1086,7 +1126,9 @@ void dce110_edp_backlight_control(
 					pwrseq_instance, link->link_powered_externally);
 	}
 
+	lvtma_us = duality_dc_lap(&lap);
 	link_transmitter_control(ctx->dc_bios, &cntl);
+	xmit_us = duality_dc_lap(&lap);
 
 	if (enable && link->dpcd_sink_ext_caps.bits.oled &&
 	    !link->dc->config.edp_no_power_sequencing &&
@@ -1121,6 +1163,12 @@ void dce110_edp_backlight_control(
 		if (pre_T11_delay)
 			msleep(pre_T11_delay);
 	}
+
+	if (t)
+		pr_info("duality-pm: eDP backlight src=%s link=%u en=%d t7=%lld lvtma=%lld xmit=%lld after=%lld total=%lld us\n",
+			READ_ONCE(duality_dm_prof_phase), link->link_index,
+			enable, t7_us, lvtma_us, xmit_us, duality_dc_lap(&lap),
+			ktime_us_delta(ktime_get(), t));
 }
 
 void dce110_enable_audio_stream(struct pipe_ctx *pipe_ctx)
@@ -1712,7 +1760,8 @@ enum dc_status dce110_apply_single_controller_ctx_to_hw(
 	struct dce_hwseq *hws = dc->hwseq;
 	const struct link_hwss *link_hwss = get_link_hwss(
 			link, &pipe_ctx->link_res);
-
+	ktime_t t = duality_dc_prof_start(), t0 = t;
+	s64 pre_us = 0, timing_us = 0, conn_us = 0, dpms_us = 0;
 
 	if (hws->funcs.disable_stream_gating) {
 		hws->funcs.disable_stream_gating(dc, pipe_ctx);
@@ -1767,6 +1816,7 @@ enum dc_status dce110_apply_single_controller_ctx_to_hw(
 				&stream->clamping);
 		odm_pipe = odm_pipe->next_odm_pipe;
 	}
+	pre_us = duality_dc_lap(&t);
 
 	/* DCN3.1 FPGA Workaround
 	 * Need to enable HPO DP Stream Encoder before setting OTG master enable.
@@ -1778,6 +1828,7 @@ enum dc_status dce110_apply_single_controller_ctx_to_hw(
 		/* Do not touch stream timing on seamless boot optimization. */
 		if (!pipe_ctx->stream->apply_seamless_boot_optimization)
 			hws->funcs.enable_stream_timing(pipe_ctx, context, dc);
+	timing_us = duality_dc_lap(&t);
 
 	if (hws->funcs.setup_vupdate_interrupt)
 		hws->funcs.setup_vupdate_interrupt(dc, pipe_ctx);
@@ -1819,10 +1870,12 @@ enum dc_status dce110_apply_single_controller_ctx_to_hw(
 			dc->link_srv->set_dsc_enable(pipe_ctx, true);
 	}
 
+	conn_us = duality_dc_lap(&t);
 	if (!stream->dpms_off &&
 	    !(link->connector_signal == SIGNAL_TYPE_EDP &&
 	      link->forced_psr_active))
 		dc->link_srv->set_dpms_on(context, pipe_ctx);
+	dpms_us = duality_dc_lap(&t);
 
 	/* DCN3.1 FPGA Workaround
 	 * Need to enable HPO DP Stream Encoder before setting OTG master enable.
@@ -1846,6 +1899,12 @@ enum dc_status dce110_apply_single_controller_ctx_to_hw(
 		pipe_ctx->stream->link->psr_settings.psr_feature_enabled = false;
 		pipe_ctx->stream->link->replay_settings.replay_feature_enabled = false;
 	}
+
+	if (t0)
+		pr_info("duality-pm: dc apply_pipe src=%s link=%u signal=%d pre=%lld timing=%lld connect=%lld dpms_on=%lld total=%lld us\n",
+			READ_ONCE(duality_dm_prof_phase), link->link_index,
+			stream->signal, pre_us, timing_us, conn_us, dpms_us,
+			ktime_us_delta(ktime_get(), t0));
 	return DC_OK;
 }
 
@@ -2080,6 +2139,8 @@ void dce110_enable_accelerated_mode(struct dc *dc, struct dc_state *context)
 	bool keep_edp_vdd_on = false;
 	bool should_clean_dsc_block = true;
 	struct dc_bios *dcb = dc->ctx->dc_bios;
+	ktime_t t = duality_dc_prof_start(), t0 = t;
+	s64 init_us = 0, bl_us = 0, clk_us = 0, pg_us = 0, edp_us = 0;
 	DC_LOGGER_INIT(dc->ctx);
 
 	get_edp_links_with_sink(dc, edp_links_with_sink, &edp_with_sink_num);
@@ -2088,6 +2149,7 @@ void dce110_enable_accelerated_mode(struct dc *dc, struct dc_state *context)
 	if (hws->funcs.init_pipes)
 		hws->funcs.init_pipes(dc, context);
 
+	init_us = duality_dc_lap(&t);
 	get_edp_streams(context, edp_streams, &edp_stream_num);
 
 	/* Check fastboot support, disable on DCE 6-8-10 because of blank screens */
@@ -2164,9 +2226,11 @@ void dce110_enable_accelerated_mode(struct dc *dc, struct dc_state *context)
 			/*turn off backlight before DP_blank and encoder powered down*/
 			hws->funcs.edp_backlight_control(edp_link_with_sink, false);
 		}
+		bl_us = duality_dc_lap(&t);
 		/*resume from S3, no vbios posting, no need to power down again*/
 		if (dcb && dcb->funcs && !dcb->funcs->is_accelerated_mode(dcb))
 			clk_mgr_exit_optimized_pwr_state(dc, dc->clk_mgr);
+		clk_us = duality_dc_lap(&t);
 
 		power_down_all_hw_blocks(dc);
 
@@ -2183,12 +2247,21 @@ void dce110_enable_accelerated_mode(struct dc *dc, struct dc_state *context)
 			clean_up_dsc_blocks(dc);
 
 		disable_vga_and_power_gate_all_controllers(dc);
+		pg_us = duality_dc_lap(&t);
 		if (edp_link_with_sink && !keep_edp_vdd_on)
 			dc->hwss.edp_power_control(edp_link_with_sink, false);
+		edp_us = duality_dc_lap(&t);
 		if (dcb && dcb->funcs && !dcb->funcs->is_accelerated_mode(dcb))
 			clk_mgr_optimize_pwr_state(dc, dc->clk_mgr);
+		clk_us += duality_dc_lap(&t);
 	}
 	bios_set_scratch_acc_mode_change(dc->ctx->dc_bios, 1);
+
+	if (t0)
+		pr_info("duality-pm: dc accel src=%s edp_fast=%d seamless=%d keep_vdd=%d init_pipes=%lld bl_off=%lld clk_pwr=%lld hw_pg=%lld edp_off=%lld total=%lld us\n",
+			READ_ONCE(duality_dm_prof_phase), can_apply_edp_fast_boot,
+			can_apply_seamless_boot, keep_edp_vdd_on, init_us, bl_us,
+			clk_us, pg_us, edp_us, ktime_us_delta(ktime_get(), t0));
 }
 
 static uint32_t compute_pstate_blackout_duration(
@@ -2663,6 +2736,9 @@ enum dc_status dce110_apply_ctx_to_hw(
 	unsigned int i;
 	bool was_hpo_acquired = resource_is_hpo_acquired(dc->current_state);
 	bool is_hpo_acquired = resource_is_hpo_acquired(context);
+	ktime_t t = duality_dc_prof_start(), t0 = t;
+	s64 reset_us = 0, setup_us = 0, pipes_us = 0;
+	unsigned int n_pipes = 0;
 
 	/* reset syncd pipes from disabled pipes */
 	if (dc->config.use_pipe_ctx_sync_logic)
@@ -2671,6 +2747,7 @@ enum dc_status dce110_apply_ctx_to_hw(
 	/* Reset old context */
 	/* look up the targets that have been removed since last commit */
 	hws->funcs.reset_hw_ctx_wrap(dc, context);
+	reset_us = duality_dc_lap(&t);
 
 	/* Skip applying if no targets */
 	if (context->stream_count <= 0)
@@ -2708,6 +2785,7 @@ enum dc_status dce110_apply_ctx_to_hw(
 	if (dc->hwseq->funcs.setup_hpo_hw_control && was_hpo_acquired != is_hpo_acquired) {
 		dc->hwseq->funcs.setup_hpo_hw_control(dc->hwseq, is_hpo_acquired);
 	}
+	setup_us = duality_dc_lap(&t);
 
 	for (i = 0; i < dc->res_pool->pipe_count; i++) {
 		struct pipe_ctx *pipe_ctx_old =
@@ -2735,12 +2813,14 @@ enum dc_status dce110_apply_ctx_to_hw(
 
 		if (DC_OK != status)
 			return status;
+		n_pipes++;
 
 #ifdef CONFIG_DRM_AMD_DC_FP
 		if (hws->funcs.resync_fifo_dccg_dio)
 			hws->funcs.resync_fifo_dccg_dio(hws, dc, context, i);
 #endif
 	}
+	pipes_us = duality_dc_lap(&t);
 
 
 	if (dc->debug.enable_otg_frame_sync_pwa && context->stream_count == 1) {
@@ -2759,6 +2839,11 @@ enum dc_status dce110_apply_ctx_to_hw(
 
 	dcb->funcs->set_scratch_critical_state(dcb, false);
 
+	if (t0)
+		pr_info("duality-pm: dc apply_ctx src=%s streams=%u pipes=%u reset=%lld setup=%lld pipes_hw=%lld tail=%lld total=%lld us\n",
+			READ_ONCE(duality_dm_prof_phase), context->stream_count,
+			n_pipes, reset_us, setup_us, pipes_us,
+			duality_dc_lap(&t), ktime_us_delta(ktime_get(), t0));
 	return DC_OK;
 }
 

@@ -22,6 +22,8 @@
  * Authors: AMD
  */
 
+#include <linux/ktime.h>
+
 #include "dm_services.h"
 
 #include "amdgpu.h"
@@ -98,6 +100,8 @@
 	dc->ctx->logger
 
 static const char DC_BUILD_ID[] = "production-build";
+
+#include "duality_pm.h"
 
 /**
  * DOC: Overview
@@ -2287,6 +2291,10 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 	struct dc_stream_state *dc_streams[MAX_STREAMS] = {0};
 	struct dc_state *old_state;
 	bool subvp_prev_use = false;
+	ktime_t t = duality_dc_prof_start(), t0 = t;
+	struct {
+		s64 pre, accel, pwait, bw, lock, mpcc, hw, sync, fe, unl, wpend, opt, tail;
+	} d = {};
 
 	dc_z10_restore(dc);
 	dc_allow_idle_optimizations(dc, false);
@@ -2302,6 +2310,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 
 	for (i = 0; i < context->stream_count; i++)
 		dc_streams[i] =  context->streams[i];
+	d.pre = duality_dc_lap(&t);
 
 	if (!dcb->funcs->is_accelerated_mode(dcb)) {
 		disable_vbios_mode_if_required(dc, context);
@@ -2315,6 +2324,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 		 */
 		disable_vbios_mode_if_required(dc, context);
 	}
+	d.accel = duality_dc_lap(&t);
 
 	if (dc->hwseq->funcs.wait_for_pipe_update_if_needed) {
 		for (i = 0; i < dc->res_pool->pipe_count; i++) {
@@ -2328,9 +2338,12 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 		}
 	}
 
+	d.pwait = duality_dc_lap(&t);
+
 	if (context->stream_count > get_seamless_boot_stream_count(context) ||
 		context->stream_count == 0)
 		dc->hwss.prepare_bandwidth(dc, context);
+	d.bw = duality_dc_lap(&t);
 
 	/* When SubVP is active, all HW programming must be done while
 	 * SubVP lock is acquired
@@ -2360,6 +2373,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 			dc->hwss.post_unlock_program_front_end(dc, context);
 		}
 	}
+	d.lock = duality_dc_lap(&t);
 
 	/* Program hardware */
 	for (i = 0; i < dc->res_pool->pipe_count; i++) {
@@ -2369,11 +2383,13 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 
 	for (i = 0; i < dc->current_state->stream_count; i++)
 		dc_dmub_srv_control_cursor_offload(dc, dc->current_state, dc->current_state->streams[i], false);
+	d.mpcc = duality_dc_lap(&t);
 
 	result = dc->hwss.apply_ctx_to_hw(dc, context);
 
 	for (i = 0; i < context->stream_count; i++)
 		dc_dmub_srv_control_cursor_offload(dc, context, context->streams[i], true);
+	d.hw = duality_dc_lap(&t);
 
 	if (result != DC_OK) {
 		/* Application of dc_state to hardware stopped. */
@@ -2382,6 +2398,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 	}
 
 	dc_trigger_sync(dc, context);
+	d.sync = duality_dc_lap(&t);
 
 	/* Full update should unconditionally be triggered when dc_commit_state_no_check is called */
 	for (i = 0; i < context->stream_count; i++) {
@@ -2409,6 +2426,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 		dc->hwss.interdependent_update_lock(dc, context, false);
 		dc->hwss.post_unlock_program_front_end(dc, context);
 	}
+	d.fe = duality_dc_lap(&t);
 
 	if (dc->hwss.commit_subvp_config)
 		dc->hwss.commit_subvp_config(dc, context);
@@ -2457,6 +2475,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 	}
 
 	dc_enable_stereo(dc, context, dc_streams, context->stream_count);
+	d.unl = duality_dc_lap(&t);
 
 	if (get_seamless_boot_stream_count(context) == 0 ||
 		context->stream_count == 0) {
@@ -2467,6 +2486,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 		 * update pending complete before optimizing bandwidth.
 		 */
 		hwss_wait_for_odm_update_pending_complete(dc, context);
+		d.wpend = duality_dc_lap(&t);
 		/* No DET may stay allocated to a HUBP without a plane (e.g. left over from VBIOS) */
 		hwss_reset_unused_det(dc, context);
 		/* pplib is notified if disp_num changed */
@@ -2475,6 +2495,7 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 		 * workaround applied during clock update
 		 */
 		dc_trigger_sync(dc, context);
+		d.opt = duality_dc_lap(&t);
 	}
 
 	if (dc->hwss.update_dsc_pg)
@@ -2505,6 +2526,15 @@ static enum dc_status dc_commit_state_no_check(struct dc *dc, struct dc_state *c
 
 	dc_state_retain(dc->current_state);
 
+	if (t0) {
+		d.tail = duality_dc_lap(&t);
+		pr_info("duality-pm: dc commit_state src=%s streams=%u pre=%lld accel=%lld pipe_wait=%lld prep_bw=%lld lock_surf=%lld mpcc_wait=%lld apply_hw=%lld sync=%lld front_end=%lld unlock_post=%lld pend_wait=%lld opt_bw=%lld tail=%lld total=%lld us\n",
+			READ_ONCE(duality_dm_prof_phase), context->stream_count,
+			d.pre, d.accel, d.pwait, d.bw, d.lock, d.mpcc, d.hw,
+			d.sync, d.fe, d.unl, d.wpend, d.opt, d.tail,
+			ktime_us_delta(ktime_get(), t0));
+	}
+
 	return result;
 }
 
@@ -2531,6 +2561,8 @@ enum dc_status dc_commit_streams(struct dc *dc, struct dc_commit_streams_params 
 	struct dc_validation_set set = {0};
 	struct pipe_ctx *pipe;
 	bool handle_exit_odm2to1 = false;
+	ktime_t t = 0, t0 = 0;
+	s64 ips_us = 0, valid_us = 0, ctx_us = 0, trans_us = 0, commit_us = 0;
 
 	if (!params)
 		return DC_ERROR_UNEXPECTED;
@@ -2542,7 +2574,9 @@ enum dc_status dc_commit_streams(struct dc *dc, struct dc_commit_streams_params 
 			dc->current_state->power_source == params->power_source)
 		return res;
 
+	t0 = t = duality_dc_prof_start();
 	dc_exit_ips_for_hw_access(dc);
+	ips_us = duality_dc_lap(&t);
 
 	DC_LOG_DC("%s: %d streams\n", __func__, params->stream_count);
 
@@ -2570,6 +2604,7 @@ enum dc_status dc_commit_streams(struct dc *dc, struct dc_commit_streams_params 
 		}
 	}
 	set.stream_count = (uint8_t)params->stream_count;
+	valid_us = duality_dc_lap(&t);
 
 	/* ODM Combine 2:1 power optimization is only applied for single stream
 	 * scenario, it uses extra pipes than needed to reduce power consumption
@@ -2586,6 +2621,7 @@ enum dc_status dc_commit_streams(struct dc *dc, struct dc_commit_streams_params 
 
 	if (handle_exit_odm2to1)
 		res = commit_minimal_transition_state(dc, dc->current_state);
+	trans_us = duality_dc_lap(&t);
 
 	context = dc_state_create_current_copy(dc);
 	if (!context)
@@ -2601,6 +2637,7 @@ enum dc_status dc_commit_streams(struct dc *dc, struct dc_commit_streams_params 
 	if (res == DC_OK && dc->res_pool->funcs->link_encs_assign && !dc->config.unify_link_enc_assignment)
 		dc->res_pool->funcs->link_encs_assign(
 			dc, context, context->streams, context->stream_count);
+	ctx_us = duality_dc_lap(&t);
 
 	if (res != DC_OK) {
 		BREAK_TO_DEBUGGER();
@@ -2618,8 +2655,10 @@ enum dc_status dc_commit_streams(struct dc *dc, struct dc_commit_streams_params 
 			goto fail;
 		}
 	}
+	trans_us += duality_dc_lap(&t);
 
 	res = dc_commit_state_no_check(dc, context);
+	commit_us = duality_dc_lap(&t);
 
 	for (i = 0; i < params->stream_count; i++) {
 		for (j = 0; j < context->stream_count; j++) {
@@ -2644,6 +2683,12 @@ fail:
 	dc_state_release(context);
 
 context_alloc_fail:
+
+	if (t0)
+		pr_info("duality-pm: dc commit_streams src=%s streams=%u res=%d ips=%lld validate=%lld ctx=%lld transition=%lld commit=%lld post=%lld total=%lld us\n",
+			READ_ONCE(duality_dm_prof_phase), params->stream_count,
+			res, ips_us, valid_us, ctx_us, trans_us, commit_us,
+			duality_dc_lap(&t), ktime_us_delta(ktime_get(), t0));
 
 	DC_LOG_DC("%s Finished.\n", __func__);
 
