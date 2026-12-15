@@ -259,8 +259,46 @@ static int amd_pmc_set_cpu_info(struct amd_pmc_dev *dev, struct pci_dev *rdev)
 	return 0;
 }
 
+static int amd_pmc_map_metrics(struct amd_pmc_dev *dev)
+{
+	u32 lo, hi;
+	u64 addr;
+	int rc;
+
+	rc = amd_pmc_send_cmd(dev, 0, &lo, SMU_MSG_LOG_GETDRAM_ADDR_LO, true);
+	if (rc)
+		return rc;
+	rc = amd_pmc_send_cmd(dev, 0, &hi, SMU_MSG_LOG_GETDRAM_ADDR_HI, true);
+	if (rc)
+		return rc;
+	addr = (u64)hi << 32 | lo;
+	if (!addr)
+		return -EINVAL;
+
+	/* On Strix Point the SMU exports its metrics in reserved DRAM shared
+	 * with ryzen_smu. A UC mapping conflicts with its existing WB alias.
+	 * Only the table is RAM; the mailbox and FCH remain uncached MMIO.
+	 */
+	if (dev->cpu_id == PCI_DEVICE_ID_AMD_1AH_M20H_ROOT &&
+	    boot_cpu_data.x86_model == 0x24) {
+		void *table = devm_memremap(dev->dev, addr, sizeof(struct smu_metrics),
+					    MEMREMAP_WB);
+
+		if (IS_ERR(table))
+			return PTR_ERR(table);
+		dev->smu_virt_addr = (__force void __iomem *)table;
+	} else {
+		dev->smu_virt_addr = devm_ioremap(dev->dev, addr, sizeof(struct smu_metrics));
+		if (!dev->smu_virt_addr)
+			return -ENOMEM;
+	}
+	return 0;
+}
+
 static int amd_pmc_setup_smu_logging(struct amd_pmc_dev *dev)
 {
+	int rc;
+
 	if (dev->cpu_id == AMD_CPU_ID_PCO) {
 		dev_warn_once(dev->dev, "SMU debugging info not supported on this platform\n");
 		return -EINVAL;
@@ -270,28 +308,17 @@ static int amd_pmc_setup_smu_logging(struct amd_pmc_dev *dev)
 	if (!dev->active_ips)
 		amd_pmc_send_cmd(dev, 0, &dev->active_ips, SMU_MSG_GET_SUP_CONSTRAINTS, true);
 
-	/* Get dram address */
 	if (!dev->smu_virt_addr) {
-		u32 phys_addr_low, phys_addr_hi;
-		u64 smu_phys_addr;
-
-		amd_pmc_send_cmd(dev, 0, &phys_addr_low, SMU_MSG_LOG_GETDRAM_ADDR_LO, true);
-		amd_pmc_send_cmd(dev, 0, &phys_addr_hi, SMU_MSG_LOG_GETDRAM_ADDR_HI, true);
-		smu_phys_addr = ((u64)phys_addr_hi << 32 | phys_addr_low);
-
-		dev->smu_virt_addr = devm_ioremap(dev->dev, smu_phys_addr,
-						  sizeof(struct smu_metrics));
-		if (!dev->smu_virt_addr)
-			return -ENOMEM;
+		rc = amd_pmc_map_metrics(dev);
+		if (rc)
+			return rc;
 	}
 
 	memset_io(dev->smu_virt_addr, 0, sizeof(struct smu_metrics));
-
-	/* Start the logging */
-	amd_pmc_send_cmd(dev, 0, NULL, SMU_MSG_LOG_RESET, false);
-	amd_pmc_send_cmd(dev, 0, NULL, SMU_MSG_LOG_START, false);
-
-	return 0;
+	rc = amd_pmc_send_cmd(dev, 0, NULL, SMU_MSG_LOG_RESET, false);
+	if (rc)
+		return rc;
+	return amd_pmc_send_cmd(dev, 0, NULL, SMU_MSG_LOG_START, false);
 }
 
 static int get_metrics_table(struct amd_pmc_dev *pdev, struct smu_metrics *table)
@@ -319,6 +346,10 @@ static void amd_pmc_validate_deepest(struct amd_pmc_dev *pdev)
 
 	if (!table.s0i3_last_entry_status)
 		dev_warn(pdev->dev, "Last suspend didn't reach deepest state\n");
+	else
+		dev_info(pdev->dev, "S0i3: entry %llu us, residency %llu us, exit %llu us\n",
+			 table.timeentering_s0i3_lastcapture, table.timein_s0i3_lastcapture,
+			 table.timeto_resume_to_os_lastcapture);
 	pm_report_hw_sleep_time(table.s0i3_last_entry_status ?
 				table.timein_s0i3_lastcapture : 0);
 }
@@ -763,8 +794,11 @@ static void amd_pmc_s2idle_prepare(void)
 	/* Reset this variable because this is a fresh suspend */
 	pdev->is_first_check_after_suspend = true;
 
-	/* Reset and Start SMU logging - to monitor the s0i3 stats */
-	amd_pmc_setup_smu_logging(pdev);
+	/* A failed capture must not block suspend or reuse the previous sample. */
+	rc = amd_pmc_setup_smu_logging(pdev);
+	pdev->smu_logging_started = !rc;
+	if (rc && pdev->cpu_id != AMD_CPU_ID_PCO)
+		dev_warn(pdev->dev, "S0i3 metrics unavailable: %d\n", rc);
 
 	/* Activate CZN specific platform bug workarounds */
 	if (pdev->cpu_id == AMD_CPU_ID_CZN && !disable_workarounds) {
@@ -823,15 +857,22 @@ static void amd_pmc_s2idle_restore(void)
 	if (rc)
 		dev_err(pdev->dev, "resume failed: %d\n", rc);
 
-	/* Let SMU know that we are looking for stats */
-	amd_pmc_dump_data(pdev);
+	if (pdev->smu_logging_started) {
+		rc = amd_pmc_dump_data(pdev);
+		if (rc) {
+			dev_warn(pdev->dev, "S0i3 metrics dump failed: %d\n", rc);
+			pdev->smu_logging_started = false;
+		}
+	}
 
 	rc = amd_stb_write(pdev, AMD_PMC_STB_S2IDLE_RESTORE);
 	if (rc)
 		dev_err(pdev->dev, "error writing to STB: %d\n", rc);
 
-	/* Notify on failed entry */
-	amd_pmc_validate_deepest(pdev);
+	if (pdev->smu_logging_started)
+		amd_pmc_validate_deepest(pdev);
+	else if (pdev->cpu_id != AMD_CPU_ID_PCO)
+		pm_report_hw_sleep_time(0);
 
 	amd_pmc_process_restore_quirks(pdev);
 }
