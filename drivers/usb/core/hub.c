@@ -32,9 +32,6 @@
 #include <linux/mutex.h>
 #include <linux/random.h>
 #include <linux/pm_qos.h>
-#include <linux/ktime.h>
-#include <linux/math64.h>
-#include <linux/suspend.h>
 #include <linux/kobject.h>
 
 #include <linux/bitfield.h>
@@ -3818,21 +3815,13 @@ int usb_port_resume(struct usb_device *udev, pm_message_t msg)
 	int		port1 = udev->portnum;
 	int		status;
 	u16		portchange, portstatus;
-	bool trace_resume = !PMSG_IS_AUTO(msg) && !hub->hdev->parent &&
-		!hub_is_superspeed(hub->hdev) &&
-		pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
-	bool cleared = false, waited = false, recovered = false;
-	u64 start = 0, step = 0, clear_ns = 0, wait_ns = 0, recovery_ns = 0;
-
-	if (trace_resume)
-		start = ktime_get_ns();
 
 	if (!test_and_set_bit(port1, hub->child_usage_bits)) {
 		status = pm_runtime_resume_and_get(&port_dev->dev);
 		if (status < 0) {
 			dev_dbg(&udev->dev, "can't resume usb port, status %d\n",
 					status);
-			goto out_trace;
+			return status;
 		}
 	}
 
@@ -3847,30 +3836,18 @@ int usb_port_resume(struct usb_device *udev, pm_message_t msg)
 	}
 
 	/* see 7.1.7.7; affects power usage, but not budgeting */
-	if (trace_resume) {
-		cleared = true;
-		step = ktime_get_ns();
-	}
 	if (hub_is_superspeed(hub->hdev))
 		status = hub_set_port_link_state(hub, port1, USB_SS_PORT_LS_U0);
 	else
 		status = usb_clear_port_feature(hub->hdev,
 				port1, USB_PORT_FEAT_SUSPEND);
-	if (trace_resume)
-		clear_ns = ktime_get_ns() - step;
 	if (status) {
 		dev_dbg(&port_dev->dev, "can't resume, status %d\n", status);
 	} else {
 		/* drive resume for USB_RESUME_TIMEOUT msec */
 		dev_dbg(&udev->dev, "usb %sresume\n",
 				(PMSG_IS_AUTO(msg) ? "auto-" : ""));
-		if (trace_resume) {
-			waited = true;
-			step = ktime_get_ns();
-		}
 		msleep(USB_RESUME_TIMEOUT);
-		if (trace_resume)
-			wait_ns = ktime_get_ns() - step;
 
 		/* Virtual root hubs can trigger on GET_PORT_STATUS to
 		 * stop resume signaling.  Then finish the resume
@@ -3893,13 +3870,7 @@ int usb_port_resume(struct usb_device *udev, pm_message_t msg)
 		}
 
 		/* TRSMRCY = 10 msec */
-		if (trace_resume) {
-			recovered = true;
-			step = ktime_get_ns();
-		}
 		msleep(10);
-		if (trace_resume)
-			recovery_ns = ktime_get_ns() - step;
 	}
 
 	if (udev->persist_enabled)
@@ -3923,19 +3894,6 @@ int usb_port_resume(struct usb_device *udev, pm_message_t msg)
 
 	usb_unlock_port(port_dev);
 
-out_trace:
-	if (trace_resume) {
-		u64 total_ns = ktime_get_ns() - start;
-
-		pr_info("duality-pm: usb %d-%d resume clear=%llu us(%d) wait=%llu us(%d) recovery=%llu us(%d) remainder=%llu us total=%llu us err=%d\n",
-			udev->bus->busnum, port1,
-			div_u64(clear_ns, NSEC_PER_USEC), cleared,
-			div_u64(wait_ns, NSEC_PER_USEC), waited,
-			div_u64(recovery_ns, NSEC_PER_USEC), recovered,
-			div_u64(total_ns - clear_ns - wait_ns - recovery_ns,
-				NSEC_PER_USEC),
-			div_u64(total_ns, NSEC_PER_USEC), status);
-	}
 	return status;
 }
 
