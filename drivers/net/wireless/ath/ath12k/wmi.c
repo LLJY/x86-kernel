@@ -7940,7 +7940,7 @@ static void ath12k_peer_sta_kickout_event(struct ath12k_base *ab, struct sk_buff
 				if (ab->hw_rev == ATH12K_HW_WCN7850_HW20)
 					ath12k_info(ab, "bmiss vdev %u peer inactivity\n",
 						    arvif->vdev_id);
-				ath12k_mac_handle_beacon_miss(ar, arvif);
+				ath12k_mac_handle_beacon_miss(arvif, true);
 				break;
 			}
 			fallthrough;
@@ -7959,7 +7959,6 @@ static void ath12k_roam_event(struct ath12k_base *ab, struct sk_buff *skb)
 {
 	struct ath12k_link_vif *arvif;
 	struct wmi_roam_event roam_ev = {};
-	struct ath12k *ar;
 	u32 vdev_id;
 	u8 roam_reason;
 
@@ -7983,8 +7982,6 @@ static void ath12k_roam_event(struct ath12k_base *ab, struct sk_buff *skb)
 		return;
 	}
 
-	ar = arvif->ar;
-
 	if (roam_reason >= WMI_ROAM_REASON_MAX)
 		ath12k_warn(ab, "ignoring unknown roam event reason %d on vdev %i\n",
 			    roam_reason, vdev_id);
@@ -7993,7 +7990,7 @@ static void ath12k_roam_event(struct ath12k_base *ab, struct sk_buff *skb)
 	case WMI_ROAM_REASON_BEACON_MISS:
 		if (ab->hw_rev == ATH12K_HW_WCN7850_HW20)
 			ath12k_info(ab, "bmiss vdev %u firmware beacon miss\n", vdev_id);
-		ath12k_mac_handle_beacon_miss(ar, arvif);
+		ath12k_mac_handle_beacon_miss(arvif, false);
 		break;
 	case WMI_ROAM_REASON_BETTER_AP:
 	case WMI_ROAM_REASON_LOW_RSSI:

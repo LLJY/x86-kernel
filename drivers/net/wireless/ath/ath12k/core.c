@@ -1686,7 +1686,7 @@ void ath12k_core_halt(struct ath12k *ar)
 	list_for_each_entry(arvif, &ar->arvifs, list) {
 		spin_lock_bh(&arvif->link_stats_lock);
 		arvif->is_up = false;
-		arvif->bmiss_monitoring = false;
+		arvif->bmiss_state = ATH12K_BMISS_IDLE;
 		arvif->bmiss_suspended = false;
 		spin_unlock_bh(&arvif->link_stats_lock);
 		cancel_delayed_work_sync(&arvif->connection_loss_work);

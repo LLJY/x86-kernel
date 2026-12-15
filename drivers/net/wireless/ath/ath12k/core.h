@@ -319,6 +319,13 @@ struct ath12k_rekey_data {
 	bool enable_offload;
 };
 
+enum ath12k_bmiss_state {
+	ATH12K_BMISS_IDLE,
+	ATH12K_BMISS_CHECK_RX,
+	ATH12K_BMISS_RX_ACTIVE,
+	ATH12K_BMISS_REPORTED,
+};
+
 struct ath12k_link_vif {
 	u32 vdev_id;
 	u32 beacon_interval;
@@ -351,7 +358,7 @@ struct ath12k_link_vif {
 	struct ath12k_link_stats link_stats;
 	/* Serialize beacon recovery with connection-loss work rearming. */
 	u64 bmiss_rx_packets;
-	bool bmiss_monitoring;
+	enum ath12k_bmiss_state bmiss_state;
 	bool bmiss_suspended;
 	spinlock_t link_stats_lock; /* Protects link_stats and bmiss state */
 
