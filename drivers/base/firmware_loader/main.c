@@ -1609,20 +1609,14 @@ static int fw_pm_notify(struct notifier_block *notify_block,
 	switch (mode) {
 	case PM_HIBERNATION_PREPARE:
 	case PM_SUSPEND_PREPARE:
-	case PM_RESTORE_PREPARE: {
-		ktime_t start = ktime_get();
-
+	case PM_RESTORE_PREPARE:
 		/*
 		 * Here, kill pending fallback requests will only kill
 		 * non-uevent firmware request to avoid stalling suspend.
 		 */
 		kill_pending_fw_fallback_reqs(false);
 		device_cache_fw_images();
-		if (mode == PM_SUSPEND_PREPARE)
-			pr_info("duality-pm: firmware cache %lld us\n",
-				ktime_us_delta(ktime_get(), start));
 		break;
-	}
 
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
