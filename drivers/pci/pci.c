@@ -1560,11 +1560,6 @@ static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool 
 
 	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
 	dev->current_state = pmcsr & PCI_PM_CTRL_STATE_MASK;
-	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
-	    ((dev->vendor == PCI_VENDOR_ID_QCOM && dev->device == 0x1107) ||
-	     (dev->vendor == PCI_VENDOR_ID_AMD && dev->device == 0x150b)))
-		pci_info(dev, "duality-pm: native request=%s PMCSR=%#x\n",
-			 pci_power_name(state), pmcsr);
 	if (dev->current_state != state)
 		pci_info_ratelimited(dev, "Refused to change power state from %s to %s\n",
 				     pci_power_name(dev->current_state),

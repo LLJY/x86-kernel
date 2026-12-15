@@ -68,17 +68,17 @@ static int __init duality_gpp5_init(void)
 late_initcall(duality_gpp5_init);
 
 /* SSDT15: M402(0, 2, 3) is serialized. Use only existing AML reads. */
-static void duality_gpp5(struct acpi_walk_state *ws, u16 opcode, u8 *predicate,
+static void duality_gpp5(struct acpi_walk_state *ws, u8 *predicate,
 			 bool finished)
 {
 	static const u8 target[] = { 0, 2, 3 };
 	union acpi_operand_object *obj;
+	ptrdiff_t offset;
 	u32 local[7];
-	bool mapping = opcode == AML_RETURN_OP;
 	unsigned int i;
 
-	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !ws->method_node ||
-	    !ACPI_COMPARE_NAMESEG(ws->method_node->name.ascii, mapping ? "M401" : "M402"))
+	if (!gpp5_armed || pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !ws->method_node ||
+	    !ACPI_COMPARE_NAMESEG(ws->method_node->name.ascii, "M402"))
 		return;
 
 	for (i = 0; i < ARRAY_SIZE(target); i++) {
@@ -94,45 +94,26 @@ static void duality_gpp5(struct acpi_walk_state *ws, u16 opcode, u8 *predicate,
 			   (u32)obj->integer.value : U32_MAX;
 	}
 
-	if (!mapping && gpp5_armed) {
-		ptrdiff_t offset = predicate - ws->parser_state.aml_start;
+	offset = predicate - ws->parser_state.aml_start;
 
-		if (offset == 0xb6) {
-			/* ACK may arrive during polling. Reject exhausted budgets. */
-			gpp5_ack = finished && local[3] == 0x130708 &&
-				    !(local[1] & BIT(10)) && local[5] > 0 &&
-				    local[5] <= 20202 ? ws : NULL;
-		} else if (!finished && offset == 0x12b && gpp5_ack == ws &&
-			   local[6] == 0x11244294 && local[3] == 0x20212210 &&
-			   local[5] == 20202) {
-			gpp5_armed = false;
-			gpp5_ack = NULL;
-			/* Retain the original first 746 iterations through the next
-			 * 1024-count maintenance boundary, including its final read.
-			 */
-			obj = acpi_ut_create_integer_object(20202 % 1024);
-			if (obj) {
-				if (ACPI_SUCCESS(acpi_ds_store_object_to_local(
-					    ACPI_REFCLASS_LOCAL, 5, obj, ws)))
-					pr_info("duality-pm: GPP5 short poll 20202 -> 746\n");
-				acpi_ut_remove_reference(obj);
-			}
-		}
-	}
-
-	if (mapping) {
-		pr_info("duality-pm: GPP5 M401 devfn=%#x index=%u limit=%u entry=%#x\n",
-			local[0], local[1], local[2], local[4]);
-	} else if (finished) {
-		pr_info("duality-pm: GPP5 M402 while+0x%tx remaining=%u last=0x%x\n",
-			predicate - ws->parser_state.aml_start, local[5], local[3]);
-	} else {
-		/* Local1 retains bit 10 across the AML command preparation mask.
-		 * Local6 is the SMN address only in the second loop.
+	if (offset == 0xb6) {
+		/* ACK may arrive during polling. Reject exhausted budgets. */
+		gpp5_ack = finished && local[3] == 0x130708 &&
+			    !(local[1] & BIT(10)) && local[5] > 0 &&
+			    local[5] <= 20202 ? ws : NULL;
+	} else if (!finished && offset == 0x12b && gpp5_ack == ws &&
+		   local[6] == 0x11244294 && local[3] == 0x20212210 &&
+		   local[5] == 20202) {
+		gpp5_armed = false;
+		gpp5_ack = NULL;
+		/* Retain the original first 746 iterations through the next
+		 * 1024-count maintenance boundary, including its final read.
 		 */
-		pr_info("duality-pm: GPP5 M402 while+0x%tx pre_ack=%u initial=%#x local6=%#x\n",
-			predicate - ws->parser_state.aml_start, !!(local[1] & BIT(10)),
-			local[3], local[6]);
+		obj = acpi_ut_create_integer_object(20202 % 1024);
+		if (obj) {
+			acpi_ds_store_object_to_local(ACPI_REFCLASS_LOCAL, 5, obj, ws);
+			acpi_ut_remove_reference(obj);
+		}
 	}
 }
 #endif
@@ -205,7 +186,7 @@ acpi_ds_exec_begin_control_op(struct acpi_walk_state *walk_state,
 #ifdef __KERNEL__
 		/* Additional iterations break above, before the allocation. */
 		if (op->common.aml_opcode == AML_WHILE_OP)
-			duality_gpp5(walk_state, AML_WHILE_OP,
+			duality_gpp5(walk_state,
 				     control_state->control.aml_predicate_start, false);
 #endif
 		control_state->control.opcode = op->common.aml_opcode;
@@ -324,7 +305,7 @@ acpi_ds_exec_end_control_op(struct acpi_walk_state *walk_state,
 		/* Predicate was false, terminate this while loop */
 
 #ifdef __KERNEL__
-		duality_gpp5(walk_state, AML_WHILE_OP,
+		duality_gpp5(walk_state,
 			     control_state->control.aml_predicate_start, true);
 #endif
 
@@ -339,9 +320,7 @@ acpi_ds_exec_end_control_op(struct acpi_walk_state *walk_state,
 		break;
 
 	case AML_RETURN_OP:
-#ifdef __KERNEL__
-		duality_gpp5(walk_state, AML_RETURN_OP, NULL, true);
-#endif
+
 		ACPI_DEBUG_PRINT((ACPI_DB_DISPATCH,
 				  "[RETURN_OP] Op=%p Arg=%p\n", op,
 				  op->common.value.arg));
