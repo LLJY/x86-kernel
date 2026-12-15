@@ -7021,6 +7021,16 @@ struct sk_buff *ieee80211_ap_probereq_get(struct ieee80211_hw *hw,
 					  struct ieee80211_vif *vif);
 
 /**
+ * ieee80211_probe_ap - check station connectivity without reporting beacon loss
+ * @vif: managed interface associated with the AP
+ *
+ * Queue the normal connection monitor probe. A failed probe still causes
+ * disconnection. Drivers validating a suspect firmware report must call
+ * ieee80211_beacon_loss() if they subsequently confirm beacon loss.
+ */
+void ieee80211_probe_ap(struct ieee80211_vif *vif);
+
+/**
  * ieee80211_beacon_loss - inform hardware does not receive beacons
  *
  * @vif: &struct ieee80211_vif pointer from the add_interface callback.

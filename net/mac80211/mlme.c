@@ -9352,6 +9352,17 @@ static void ieee80211_sta_conn_mon_timer(struct timer_list *t)
 	wiphy_work_queue(local->hw.wiphy, &sdata->u.mgd.monitor_work);
 }
 
+void ieee80211_probe_ap(struct ieee80211_vif *vif)
+{
+	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+
+	if (WARN_ON_ONCE(vif->type != NL80211_IFTYPE_STATION))
+		return;
+
+	wiphy_work_queue(sdata->local->hw.wiphy, &sdata->u.mgd.monitor_work);
+}
+EXPORT_SYMBOL(ieee80211_probe_ap);
+
 static void ieee80211_sta_monitor_work(struct wiphy *wiphy,
 				       struct wiphy_work *work)
 {
