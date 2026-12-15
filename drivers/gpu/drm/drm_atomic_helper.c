@@ -29,7 +29,6 @@
 #include <linux/dma-fence.h>
 #include <linux/ktime.h>
 #include <linux/media-bus-format.h>
-#include <linux/suspend.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -2038,73 +2037,13 @@ void drm_atomic_helper_commit_tail_rpm(struct drm_atomic_commit *state)
 }
 EXPORT_SYMBOL(drm_atomic_helper_commit_tail_rpm);
 
-/* Profile just the first active scanout after userspace can run again.
- * No allocation, extra state references or steady-state clock reads.
- */
-static unsigned long duality_commit_until;
-static struct drm_atomic_commit *duality_commit;
-
-#if IS_BUILTIN(CONFIG_DRM_KMS_HELPER) && IS_ENABLED(CONFIG_SUSPEND)
-static int duality_drm_pm(struct notifier_block *nb, unsigned long event, void *data)
-{
-	if (event == PM_POST_SUSPEND)
-		WRITE_ONCE(duality_commit_until, jiffies + 3 * HZ);
-	else if (event == PM_SUSPEND_PREPARE)
-		WRITE_ONCE(duality_commit_until, 0);
-	return NOTIFY_DONE;
-}
-
-static int __init duality_drm_init(void)
-{
-	pm_notifier(duality_drm_pm, 0);
-	return 0;
-}
-late_initcall(duality_drm_init);
-#endif
-
-static void duality_drm_submit(struct drm_atomic_commit *state, unsigned long until,
-			       bool nonblock, ktime_t start, ktime_t prepared, ktime_t ready)
-{
-	struct drm_connector_list_iter iter;
-	struct drm_connector *connector;
-	struct drm_crtc_state *cs;
-	struct drm_crtc *crtc;
-	u32 edp = 0;
-	unsigned int i;
-
-	if (time_after(jiffies, until)) {
-		cmpxchg(&duality_commit_until, until, 0);
-		return;
-	}
-
-	drm_connector_list_iter_begin(state->dev, &iter);
-	drm_for_each_connector_iter(connector, &iter)
-		if (connector->connector_type == DRM_MODE_CONNECTOR_eDP)
-			edp |= drm_connector_mask(connector);
-	drm_connector_list_iter_end(&iter);
-
-	for_each_new_crtc_in_state(state, crtc, cs, i) {
-		if (!cs->active || !cs->plane_mask || !(cs->connector_mask & edp))
-			continue;
-		if (cmpxchg(&duality_commit_until, until, 0) != until)
-			return;
-		WRITE_ONCE(duality_commit, state);
-		drm_info(state->dev, "duality-pm: DRM submit %s crtc=%u connectors=%#x planes=%#x nonblock=%d us prepare=%lld fence=%lld swap=%lld\n",
-			 current->comm, crtc->base.id, cs->connector_mask, cs->plane_mask,
-			 nonblock, ktime_us_delta(prepared, start), ktime_us_delta(ready, prepared),
-			 ktime_us_delta(ktime_get(), ready));
-		break;
-	}
-}
-
 static void commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *dev = state->dev;
 	const struct drm_mode_config_helper_funcs *funcs;
 	struct drm_crtc_state *new_crtc_state;
 	struct drm_crtc *crtc;
-	ktime_t start, fenced = 0, ready = 0;
-	bool profile = unlikely(READ_ONCE(duality_commit) == state);
+	ktime_t start;
 	s64 commit_time_ms;
 	unsigned int i, new_self_refresh_mask = 0;
 
@@ -2120,17 +2059,11 @@ static void commit_tail(struct drm_atomic_commit *state)
 	 * These times will be averaged out in the self refresh helpers to avoid
 	 * overreacting over one outlier frame
 	 */
-	if (profile)
-		drm_info(dev, "duality-pm: DRM worker start\n");
 	start = ktime_get();
 
 	drm_atomic_helper_wait_for_fences(dev, state, false);
-	if (profile)
-		fenced = ktime_get();
 
 	drm_atomic_helper_wait_for_dependencies(state);
-	if (profile)
-		ready = ktime_get();
 
 	/*
 	 * We cannot safely access new_crtc_state after
@@ -2147,12 +2080,6 @@ static void commit_tail(struct drm_atomic_commit *state)
 		drm_atomic_helper_commit_tail(state);
 
 	commit_time_ms = ktime_ms_delta(ktime_get(), start);
-	if (profile) {
-		cmpxchg(&duality_commit, state, NULL);
-		drm_info(dev, "duality-pm: DRM worker us fences=%lld dependencies=%lld tail=%lld\n",
-			 ktime_us_delta(fenced, start), ktime_us_delta(ready, fenced),
-			 ktime_us_delta(ktime_get(), ready));
-	}
 	if (commit_time_ms > 0)
 		drm_self_refresh_helper_update_avg_times(state,
 						 (unsigned long)commit_time_ms,
@@ -2325,8 +2252,6 @@ int drm_atomic_helper_commit(struct drm_device *dev,
 			     struct drm_atomic_commit *state,
 			     bool nonblock)
 {
-	unsigned long until = READ_ONCE(duality_commit_until);
-	ktime_t start = 0, prepared = 0, ready = 0;
 	int ret;
 
 	if (state->async_update) {
@@ -2340,8 +2265,6 @@ int drm_atomic_helper_commit(struct drm_device *dev,
 		return 0;
 	}
 
-	if (unlikely(until))
-		start = ktime_get();
 	ret = drm_atomic_helper_setup_commit(state, nonblock);
 	if (ret)
 		return ret;
@@ -2352,15 +2275,11 @@ int drm_atomic_helper_commit(struct drm_device *dev,
 	if (ret)
 		return ret;
 
-	if (unlikely(until))
-		prepared = ktime_get();
 	if (!nonblock) {
 		ret = drm_atomic_helper_wait_for_fences(dev, state, true);
 		if (ret)
 			goto err;
 	}
-	if (unlikely(until))
-		ready = ktime_get();
 
 	/*
 	 * This is the point of no return - everything below never fails except
@@ -2392,8 +2311,6 @@ int drm_atomic_helper_commit(struct drm_device *dev,
 	 * make sure work items don't artificially stall on each another.
 	 */
 
-	if (unlikely(until))
-		duality_drm_submit(state, until, nonblock, start, prepared, ready);
 	drm_atomic_commit_get(state);
 	if (nonblock)
 		queue_work(system_dfl_wq, &state->commit_work);
