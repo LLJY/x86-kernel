@@ -491,16 +491,30 @@ static void dpm_show_time(ktime_t starttime, pm_message_t state, int error,
 	if (usecs == 0)
 		usecs = 1;
 
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		pr_info("duality-pm: %s %s %d us err=%d\n", pm_verb(state.event),
+			info ?: "devices", usecs, error);
+
 	pm_pr_dbg("%s%s%s of devices %s after %ld.%03ld msecs\n",
 		  info ?: "", info ? " " : "", pm_verb(state.event),
 		  error ? "aborted" : "complete",
 		  usecs / USEC_PER_MSEC, usecs % USEC_PER_MSEC);
 }
 
+static void duality_pm_elapsed(struct device *dev, pm_message_t state,
+			       const char *info, ktime_t start, int error)
+{
+	s64 us = ktime_us_delta(ktime_get(), start);
+
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE && (us >= 5000 || error))
+		dev_info(dev, "duality-pm: %s %s%lld us err=%d\n",
+			 pm_verb(state.event), info ?: "", us, error);
+}
+
 static int dpm_run_callback(pm_callback_t cb, struct device *dev,
 			    pm_message_t state, const char *info)
 {
-	ktime_t calltime;
+	ktime_t calltime, start;
 	int error;
 
 	if (!cb)
@@ -510,7 +524,9 @@ static int dpm_run_callback(pm_callback_t cb, struct device *dev,
 
 	pm_dev_dbg(dev, state, info);
 	trace_device_pm_callback_start(dev, info, state.event);
+	start = ktime_get();
 	error = cb(dev);
+	duality_pm_elapsed(dev, state, info, start, error);
 	trace_device_pm_callback_end(dev, error);
 	suspend_report_result(dev, cb, error);
 
@@ -1329,6 +1345,7 @@ out:
 void dpm_complete(pm_message_t state)
 {
 	struct list_head list;
+	ktime_t begin = ktime_get(), start;
 
 	trace_suspend_resume(TPS("dpm_complete"), state.event, true);
 
@@ -1344,7 +1361,9 @@ void dpm_complete(pm_message_t state)
 		mutex_unlock(&dpm_list_mtx);
 
 		trace_device_pm_callback_start(dev, "", state.event);
+		start = ktime_get();
 		device_complete(dev, state);
+		duality_pm_elapsed(dev, state, "complete ", start, 0);
 		trace_device_pm_callback_end(dev, 0);
 
 		put_device(dev);
@@ -1358,6 +1377,7 @@ void dpm_complete(pm_message_t state)
 	thermal_pm_complete();
 	/* Allow device probing and trigger re-probing of deferred devices */
 	device_unblock_probing();
+	dpm_show_time(begin, state, 0, "complete");
 	trace_suspend_resume(TPS("dpm_complete"), state.event, false);
 }
 
@@ -1893,12 +1913,14 @@ static int legacy_suspend(struct device *dev, pm_message_t state,
 			  const char *info)
 {
 	int error;
-	ktime_t calltime;
+	ktime_t calltime, start;
 
 	calltime = initcall_debug_start(dev, cb);
 
 	trace_device_pm_callback_start(dev, info, state.event);
+	start = ktime_get();
 	error = cb(dev, state);
+	duality_pm_elapsed(dev, state, info, start, error);
 	trace_device_pm_callback_end(dev, error);
 	suspend_report_result(dev, cb, error);
 
@@ -2306,13 +2328,16 @@ int dpm_prepare(pm_message_t state)
 	mutex_lock(&dpm_list_mtx);
 	while (!list_empty(&dpm_list) && !error) {
 		struct device *dev = to_device(dpm_list.next);
+		ktime_t start;
 
 		get_device(dev);
 
 		mutex_unlock(&dpm_list_mtx);
 
 		trace_device_pm_callback_start(dev, "", state.event);
+		start = ktime_get();
 		error = device_prepare(dev, state);
+		duality_pm_elapsed(dev, state, "prepare ", start, error);
 		trace_device_pm_callback_end(dev, error);
 
 		mutex_lock(&dpm_list_mtx);

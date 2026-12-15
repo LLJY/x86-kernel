@@ -375,18 +375,26 @@ static int suspend_test(int level)
  */
 static int suspend_prepare(suspend_state_t state)
 {
+	ktime_t start, console, notified;
 	int error;
 
 	if (!sleep_state_supported(state))
 		return -EPERM;
 
+	start = ktime_get();
 	pm_prepare_console();
+	console = ktime_get();
 
 	error = pm_notifier_call_chain_robust(PM_SUSPEND_PREPARE, PM_POST_SUSPEND);
 	if (error)
 		goto Restore;
 
+	notified = ktime_get();
 	filesystems_freeze(filesystem_freeze_enabled);
+	if (state == PM_SUSPEND_TO_IDLE)
+		pr_info("duality-pm: pre-freeze us console=%lld notifiers=%lld filesystems=%lld\n",
+			ktime_us_delta(console, start), ktime_us_delta(notified, console),
+			ktime_us_delta(ktime_get(), notified));
 	trace_suspend_resume(TPS("freeze_processes"), 0, true);
 	error = suspend_freeze_processes();
 	trace_suspend_resume(TPS("freeze_processes"), 0, false);
@@ -450,7 +458,9 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 		goto Platform_wake;
 
 	if (state == PM_SUSPEND_TO_IDLE) {
+		pr_info("duality-pm: s2idle loop enter\n");
 		s2idle_loop();
+		pr_info("duality-pm: s2idle loop exit\n");
 		goto Platform_wake;
 	}
 
