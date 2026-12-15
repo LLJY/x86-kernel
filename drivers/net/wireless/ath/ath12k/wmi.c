@@ -3625,6 +3625,10 @@ int ath12k_wmi_send_set_current_country_cmd(struct ath12k *ar,
 	memcpy(&cmd->new_alpha2, &arg->alpha2, sizeof(arg->alpha2));
 	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_SET_CURRENT_COUNTRY_CMDID);
 
+	if (ar->ab->hw_rev == ATH12K_HW_WCN7850_HW20)
+		ath12k_info(ar->ab, "regdiag country request %.2s pdev %u send %d\n",
+			    arg->alpha2, ar->pdev->pdev_id, ret);
+
 	ath12k_dbg(ar->ab, ATH12K_DBG_WMI,
 		   "set current country pdev id %d alpha2 %c%c\n",
 		   ar->pdev->pdev_id,
@@ -7225,9 +7229,12 @@ static int ath12k_reg_11d_new_cc_event(struct ath12k_base *ab, struct sk_buff *s
 	memcpy(&ab->new_alpha2, &ev->new_alpha2, REG_ALPHA2_LEN);
 	spin_unlock_bh(&ab->base_lock);
 
-	ath12k_dbg(ab, ATH12K_DBG_WMI, "wmi 11d new cc %c%c\n",
-		   ab->new_alpha2[0],
-		   ab->new_alpha2[1]);
+	if (ab->hw_rev == ATH12K_HW_WCN7850_HW20)
+		ath12k_info(ab, "regdiag 11d country hint %.2s\n",
+			    (const char *)&ev->new_alpha2);
+	else
+		ath12k_dbg(ab, ATH12K_DBG_WMI, "wmi 11d new cc %.2s\n",
+			   (const char *)&ev->new_alpha2);
 
 	for (i = 0; i < ab->num_radios; i++) {
 		pdev = &ab->pdevs[i];
@@ -7274,6 +7281,10 @@ static int ath12k_reg_chan_list_event(struct ath12k_base *ab, struct sk_buff *sk
 	 * the end and it does not time out.
 	 */
 	pdev_idx = reg_info->phy_id;
+
+	if (ab->hw_rev == ATH12K_HW_WCN7850_HW20)
+		ath12k_info(ab, "regdiag firmware channel list %.2s phy %u status %u\n",
+			    reg_info->alpha2, pdev_idx, reg_info->status_code);
 
 	spin_lock_bh(&ab->base_lock);
 	ret = ath12k_reg_validate_reg_info(ab, reg_info);
