@@ -1846,149 +1846,6 @@ static void amdgpu_dm_dump_links_and_sinks(struct amdgpu_device *adev)
 	}
 }
 
-/*
- * duality-pm display profile window. dm_resume() arms it after an s2idle
- * restore. It closes at the first post-notify commit tail that enables a CRTC,
- * after DUALITY_PROF_TAILS tail reports, or after DUALITY_PROF_MS, whichever
- * comes first. dce110_hwseq.c reads duality_dm_prof_until/phase to time eDP
- * power sequencing. Keep stream timings local to the owning commit.
- */
-#define DUALITY_PROF_MS		10000
-#define DUALITY_PROF_TAILS	6
-#define DUALITY_PROF_SLOW_US	5000
-
-enum { DU_HPD, DU_TYPE, DU_LOCK, DU_IPS, DU_DETECT, DU_DELAY, DU_UPDATE, DU_N };
-
-struct duality_conn_sum {
-	s64 us[DU_N];
-	unsigned int n, slow;
-};
-
-struct duality_tail_prof {
-	const char *src;
-	s64 deps, streams, mid, planes, post, flip, total;
-	s64 lock, dc, bl;
-	u32 crtcs, modeset, on, n_planes;
-};
-
-static const char duality_ph_resume[] = "resume";
-static const char duality_ph_cached[] = "cached";
-static const char duality_ph_notify[] = "notify";
-static const char duality_ph_wake[] = "wake";
-
-static struct amdgpu_device *duality_first_commit;	/* notify sent, first tail pending */
-static struct amdgpu_device *duality_prof_adev;		/* window armed for this device */
-static atomic_t duality_prof_tails;
-unsigned long duality_dm_prof_until;			/* jiffies, 0 = closed */
-const char *duality_dm_prof_phase;
-
-static bool duality_prof_on(struct amdgpu_device *adev)
-{
-	return unlikely(READ_ONCE(duality_prof_adev) == adev);
-}
-
-/* Microseconds since *t, restarting *t. *t == 0 means profiling is off. */
-static s64 duality_lap(ktime_t *t)
-{
-	ktime_t now;
-	s64 us;
-
-	if (!*t)
-		return 0;
-	now = ktime_get();
-	us = ktime_us_delta(now, *t);
-	*t = now;
-	return us;
-}
-
-static void duality_prof_arm(struct amdgpu_device *adev)
-{
-	WRITE_ONCE(duality_first_commit, NULL);
-	atomic_set(&duality_prof_tails, DUALITY_PROF_TAILS);
-	WRITE_ONCE(duality_dm_prof_phase, duality_ph_resume);
-	WRITE_ONCE(duality_dm_prof_until,
-		   (jiffies + msecs_to_jiffies(DUALITY_PROF_MS)) | 1);
-	WRITE_ONCE(duality_prof_adev, adev);
-}
-
-static void duality_prof_close(struct amdgpu_device *adev)
-{
-	WRITE_ONCE(duality_dm_prof_until, 0);
-	cmpxchg(&duality_prof_adev, adev, NULL);
-}
-
-static void duality_conn_done(struct drm_device *ddev,
-			      struct amdgpu_dm_connector *aconnector,
-			      enum dc_connection_type type, bool detected,
-			      const s64 *cp, struct duality_conn_sum *sum)
-{
-	s64 total = 0;
-	int k;
-
-	for (k = 0; k < DU_N; k++) {
-		sum->us[k] += cp[k];
-		total += cp[k];
-	}
-	sum->n++;
-	if (total < DUALITY_PROF_SLOW_US)
-		return;
-
-	sum->slow++;
-	drm_info(ddev,
-		 "duality-pm: connector %s link=%u signal=%d type=%d detected=%d hpd_lock=%lld type_probe=%lld dc_lock=%lld ips=%lld detect=%lld delay=%lld update=%lld us\n",
-		 aconnector->base.name, aconnector->dc_link->link_index,
-		 aconnector->dc_link->connector_signal, type, detected,
-		 cp[DU_HPD], cp[DU_TYPE], cp[DU_LOCK], cp[DU_IPS],
-		 cp[DU_DETECT], cp[DU_DELAY], cp[DU_UPDATE]);
-}
-
-static ktime_t duality_tail_begin(struct drm_atomic_commit *state,
-				  struct duality_tail_prof *tp)
-{
-	struct drm_crtc *crtc;
-	struct drm_crtc_state *old_state, *new_state;
-	ktime_t now = ktime_get();
-	u32 i;
-
-	tp->src = READ_ONCE(duality_dm_prof_phase);
-
-	for_each_oldnew_crtc_in_state(state, crtc, old_state, new_state, i) {
-		bool modeset = drm_atomic_crtc_needs_modeset(new_state);
-
-		tp->crtcs |= drm_crtc_mask(crtc);
-		tp->n_planes += hweight32(new_state->plane_mask);
-		if (modeset)
-			tp->modeset |= drm_crtc_mask(crtc);
-		if (new_state->active && (!old_state->active || modeset))
-			tp->on |= drm_crtc_mask(crtc);
-	}
-	return now;
-}
-
-static void duality_tail_done(struct drm_device *dev, struct amdgpu_device *adev,
-			      struct duality_tail_prof *tp, ktime_t t0)
-{
-	bool post = tp->src != duality_ph_resume && tp->src != duality_ph_cached;
-	bool open = time_before(jiffies, READ_ONCE(duality_dm_prof_until));
-
-	if (READ_ONCE(duality_first_commit) == adev &&
-	    cmpxchg(&duality_first_commit, adev, NULL) == adev)
-		drm_info(dev, "duality-pm: first post-notify commit tail done\n");
-
-	if (open && atomic_dec_if_positive(&duality_prof_tails) >= 0) {
-		tp->total = ktime_us_delta(ktime_get(), t0);
-		drm_info(dev,
-			 "duality-pm: commit tail src=%s crtcs=%#x modeset=%#x on=%#x nplanes=%u deps=%lld streams=%lld (lock=%lld dc=%lld bl=%lld) mid=%lld planes=%lld post=%lld flip=%lld total=%lld us\n",
-			 tp->src, tp->crtcs, tp->modeset, tp->on,
-			 tp->n_planes, tp->deps, tp->streams,
-			 tp->lock, tp->dc, tp->bl, tp->mid, tp->planes, tp->post,
-			 tp->flip, tp->total);
-	}
-
-	if (post && (tp->on || !open || atomic_read(&duality_prof_tails) <= 0))
-		duality_prof_close(adev);
-}
-
 static bool edp_overlap = true;
 module_param(edp_overlap, bool, 0600);
 MODULE_PARM_DESC(edp_overlap, "Overlap fixed CSOT panel readiness with Framework 13 AI 300 s2idle resume");
@@ -2024,7 +1881,6 @@ static bool duality_start_panel(struct amdgpu_display_manager *dm,
 
 	link->dc->hwss.edp_power_control(link, true);
 	WRITE_ONCE(link->edp_resume_wait_pending, true);
-	pr_info("duality-pm: eDP retained sink, waiting at first use\n");
 	return true;
 }
 
@@ -2041,13 +1897,7 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 	struct dc_state *dc_state;
 	int i, r, j;
 	struct dc_commit_streams_params commit_params = {};
-	bool prof = adev->in_s0ix;
-	bool overlap = prof && adev->pdev->device == 0x150e && READ_ONCE(edp_overlap);
-	ktime_t lap = prof ? ktime_get() : 0;
-	struct duality_conn_sum csum = {};
-	struct {
-		s64 pre, dmub, power, dc, irq, ips, detect, cached, mst, late, notify;
-	} st = {};
+	bool overlap = adev->in_s0ix && adev->pdev->device == 0x150e && READ_ONCE(edp_overlap);
 
 	if (dm->dc->caps.ips_support) {
 		if (!amdgpu_in_reset(adev))
@@ -2141,12 +1991,6 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 
 		return 0;
 	}
-	if (adev->in_s0ix) {
-		drm_info(ddev, "duality-pm: display restore start\n");
-		duality_prof_arm(adev);
-		st.pre = duality_lap(&lap);
-	}
-
 	/* Recreate dc_state - DC invalidates it when setting power state to S3. */
 	dc_state_release(dm_state->context);
 	dm_state->context = dc_state_create(dm->dc, NULL);
@@ -2161,18 +2005,12 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 		dc_enable_dmub_outbox(adev->dm.dc);
 	}
 
-	st.dmub = duality_lap(&lap);
-
 	/* power on hardware */
 	dc_dmub_srv_set_power_state(dm->dc->ctx->dmub_srv, DC_ACPI_CM_POWER_STATE_D0);
 	dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D0);
-	st.power = duality_lap(&lap);
 
 	/* program HPD filter */
 	dc_resume(dm->dc);
-	st.dc = duality_lap(&lap);
-	if (adev->in_s0ix)
-		drm_info(ddev, "duality-pm: display core resumed\n");
 
 	scoped_guard(mutex, &dm->dc_lock)
 		amdgpu_dm_ism_enable(dm);
@@ -2187,19 +2025,15 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 
 	/* On resume we need to rewrite the MSTM control bits to enable MST*/
 	s3_handle_mst(ddev, false);
-	st.irq = duality_lap(&lap);
 
 	/* Exit IPS before the detection loop's first AUX/DDC access. */
 	scoped_guard(mutex, &dm->dc_lock)
 		dc_exit_ips_for_hw_access(dm->dc);
-	st.ips = duality_lap(&lap);
 
 	/* Do detection*/
 	drm_connector_list_iter_begin(ddev, &iter);
 	drm_for_each_connector_iter(connector, &iter) {
-		bool ret = false;
-		s64 cp[DU_N] = {};
-		ktime_t clap;
+		bool ret;
 
 		if (connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK)
 			continue;
@@ -2221,28 +2055,22 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 		    !aconnector->dc_link->edp_sink_present)
 			continue;
 
-		clap = prof ? ktime_get() : 0;
 		guard(mutex)(&aconnector->hpd_lock);
-		cp[DU_HPD] = duality_lap(&clap);
 		if (overlap && duality_start_panel(dm, aconnector)) {
 			overlap = false;
 			continue;
 		}
 		if (!dc_link_detect_connection_type(aconnector->dc_link, &new_connection_type))
 			drm_err(adev_to_drm(adev), "KMS: Failed to detect connector\n");
-		cp[DU_TYPE] = duality_lap(&clap);
 
 		if ((aconnector->base.force && new_connection_type == dc_connection_none)
 				|| (dm->dc->config.imac5K_support &&
 					!dm->dc->config.imac5K_using_5K &&
 					aconnector->dc_link->link_index == 1)) {
 			amdgpu_dm_emulated_link_detect(aconnector->dc_link);
-			cp[DU_DETECT] = duality_lap(&clap);
 		} else {
 			guard(mutex)(&dm->dc_lock);
-			cp[DU_LOCK] = duality_lap(&clap);
 			dc_exit_ips_for_hw_access(dm->dc);
-			cp[DU_IPS] = duality_lap(&clap);
 			if (dm->dc->config.imac5K_using_5K &&
 					aconnector->dc_link->link_index == 1) {
 				const u8 value = 1;
@@ -2250,11 +2078,9 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 				core_link_write_dpcd(dm->dc->links[0], 0x4F1, &value, 1);
 			}
 			ret = dc_link_detect(aconnector->dc_link, DETECT_REASON_RESUMEFROMS3S4);
-			cp[DU_DETECT] = duality_lap(&clap);
 			if (ret) {
 				/* w/a delay for certain panels */
 				amdgpu_dm_apply_delay_after_dpcd_poweroff(adev, aconnector->dc_sink);
-				cp[DU_DELAY] = duality_lap(&clap);
 			}
 		}
 
@@ -2265,31 +2091,10 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 			dc_sink_release(aconnector->dc_sink);
 		aconnector->dc_sink = NULL;
 		amdgpu_dm_update_connector_after_detect(aconnector);
-		if (prof) {
-			cp[DU_UPDATE] = duality_lap(&clap);
-			duality_conn_done(ddev, aconnector, new_connection_type,
-					  ret, cp, &csum);
-		}
 	}
 	drm_connector_list_iter_end(&iter);
-	st.detect = duality_lap(&lap);
-	if (overlap)
-		drm_info(ddev, "duality-pm: eDP overlap ineligible, used normal detection\n");
 
-	if (adev->in_s0ix)
-		drm_info(ddev, "duality-pm: connector detection done\n");
-	if (prof) {
-		WRITE_ONCE(duality_dm_prof_phase, duality_ph_cached);
-		lap = ktime_get();
-	}
 	dm_destroy_cached_state(adev);
-	st.cached = duality_lap(&lap);
-	if (prof)
-		WRITE_ONCE(duality_dm_prof_phase, duality_ph_resume);
-	if (adev->in_s0ix)
-		drm_info(ddev, "duality-pm: cached state restored\n");
-	if (prof)
-		lap = ktime_get();
 
 	/* Do mst topology probing after resuming cached state*/
 	drm_connector_list_iter_begin(ddev, &iter);
@@ -2314,7 +2119,6 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 			drm_dp_mst_topology_queue_probe(&aconnector->mst_mgr);
 	}
 	drm_connector_list_iter_end(&iter);
-	st.mst = duality_lap(&lap);
 
 	/* Debug dump: list all DC links and their associated sinks after detection
 	 * is complete for all connectors. This provides a comprehensive view of the
@@ -2325,29 +2129,8 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
 	amdgpu_dm_irq_resume_late(adev);
 
 	amdgpu_dm_smu_write_watermarks_table(adev);
-	st.late = duality_lap(&lap);
 
-	if (adev->in_s0ix) {
-		WRITE_ONCE(duality_first_commit, adev);
-		WRITE_ONCE(duality_dm_prof_phase, duality_ph_notify);
-		drm_info(ddev, "duality-pm: display hotplug notify\n");
-	}
-	if (prof)
-		lap = ktime_get();
 	drm_kms_helper_hotplug_event(ddev);
-	if (prof) {
-		st.notify = duality_lap(&lap);
-		WRITE_ONCE(duality_dm_prof_phase, duality_ph_wake);
-		drm_info(ddev,
-			 "duality-pm: display resume stages pre=%lld dmub=%lld power=%lld dc_resume=%lld irq_mst=%lld ips=%lld detect=%lld cached=%lld mst_probe=%lld late=%lld hotplug=%lld us\n",
-			 st.pre, st.dmub, st.power, st.dc, st.irq, st.ips,
-			 st.detect, st.cached, st.mst, st.late, st.notify);
-		drm_info(ddev,
-			 "duality-pm: display detect sum conns=%u slow=%u hpd_lock=%lld type_probe=%lld dc_lock=%lld ips=%lld detect=%lld delay=%lld update=%lld us\n",
-			 csum.n, csum.slow, csum.us[DU_HPD], csum.us[DU_TYPE],
-			 csum.us[DU_LOCK], csum.us[DU_IPS], csum.us[DU_DETECT],
-			 csum.us[DU_DELAY], csum.us[DU_UPDATE]);
-	}
 
 	return 0;
 }
@@ -4869,8 +4652,7 @@ static void amdgpu_dm_mod_power_setup_streams(struct drm_atomic_commit *state,
 }
 
 static void amdgpu_dm_commit_streams(struct drm_atomic_commit *state,
-					struct dc_state *dc_state,
-					struct duality_tail_prof *tp)
+					struct dc_state *dc_state)
 {
 	struct drm_device *dev = state->dev;
 	struct amdgpu_device *adev = drm_to_adev(dev);
@@ -4884,8 +4666,6 @@ static void amdgpu_dm_commit_streams(struct drm_atomic_commit *state,
 	u32 i;
 	struct dc_commit_streams_params params = {dc_state->streams, dc_state->stream_count};
 	bool set_backlight_level = false;
-	bool prof = tp->src != NULL;
-	ktime_t lap;
 
 	/* Disable writeback */
 	for_each_old_connector_in_state(state, connector, old_con_state, i) {
@@ -5026,12 +4806,9 @@ static void amdgpu_dm_commit_streams(struct drm_atomic_commit *state,
 	}
 
 	dm_enable_per_frame_crtc_master_sync(dc_state);
-	lap = prof ? ktime_get() : 0;
 	mutex_lock(&dm->dc_lock);
 	dc_exit_ips_for_hw_access(dm->dc);
-	tp->lock = duality_lap(&lap);
 	WARN_ON(!dc_commit_streams(dm->dc, &params));
-	tp->dc = duality_lap(&lap);
 
 	if (dm->imac5K_support) {
 		for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
@@ -5103,14 +4880,12 @@ static void amdgpu_dm_commit_streams(struct drm_atomic_commit *state,
 	 * level. (the dm->brightness is the correct panel level)
 	 * So we set the backlight level with dm->brightness value after set mode
 	 */
-	lap = prof ? ktime_get() : 0;
 	if (set_backlight_level) {
 		for (i = 0; i < dm->num_of_edps; i++) {
 			if (dm->backlight_dev[i])
 				amdgpu_dm_backlight_set_level(dm, i, dm->brightness[i]);
 		}
 	}
-	tp->bl = duality_lap(&lap);
 }
 
 static void dm_set_writeback(struct amdgpu_display_manager *dm,
@@ -5483,25 +5258,17 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
 	struct drm_connector_state *old_con_state = NULL, *new_con_state = NULL;
 	struct dm_crtc_state *dm_old_crtc_state, *dm_new_crtc_state;
 	int crtc_disable_count = 0;
-	bool prof = duality_prof_on(adev);
-	struct duality_tail_prof tp = {};
-	ktime_t t0 = 0, lap = 0;
-
-	if (unlikely(prof))
-		lap = t0 = duality_tail_begin(state, &tp);
 
 	trace_amdgpu_dm_atomic_commit_tail_begin(state);
 
 	drm_atomic_helper_update_legacy_modeset_state(dev, state);
 	drm_dp_mst_atomic_wait_for_dependencies(state);
-	tp.deps = duality_lap(&lap);
 
 	dm_state = dm_atomic_get_new_state(state);
 	if (dm_state && dm_state->context) {
 		dc_state = dm_state->context;
-		amdgpu_dm_commit_streams(state, dc_state, &tp);
+		amdgpu_dm_commit_streams(state, dc_state);
 	}
-	tp.streams = duality_lap(&lap);
 
 	amdgpu_dm_update_hdcp(state);
 
@@ -5699,8 +5466,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
 		if (new_crtc_state->async_flip)
 			wait_for_vblank = false;
 
-	tp.mid = duality_lap(&lap);
-
 	/* update planes when needed per crtc*/
 	for_each_new_crtc_in_state(state, crtc, new_crtc_state, j) {
 		dm_new_crtc_state = to_dm_crtc_state(new_crtc_state);
@@ -5708,7 +5473,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
 		if (dm_new_crtc_state->stream)
 			amdgpu_dm_commit_planes(state, dev, dm, crtc, wait_for_vblank);
 	}
-	tp.planes = duality_lap(&lap);
 
 	/* Enable writeback */
 	for_each_new_connector_in_state(state, connector, new_con_state, i) {
@@ -5759,14 +5523,11 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
 	}
 	spin_unlock_irqrestore(&adev_to_drm(adev)->event_lock, flags);
 
-	tp.post = duality_lap(&lap);
-
 	/* Signal HW programming completion */
 	drm_atomic_helper_commit_hw_done(state);
 
 	if (wait_for_vblank)
 		drm_atomic_helper_wait_for_flip_done(dev, state);
-	tp.flip = duality_lap(&lap);
 
 	drm_atomic_helper_cleanup_planes(dev, state);
 
@@ -5792,8 +5553,6 @@ static void amdgpu_dm_atomic_commit_tail(struct drm_atomic_commit *state)
 	pm_runtime_mark_last_busy(dev->dev);
 
 	trace_amdgpu_dm_atomic_commit_tail_finish(state);
-	if (unlikely(prof))
-		duality_tail_done(dev, adev, &tp, t0);
 }
 
 /*

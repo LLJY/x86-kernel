@@ -35,8 +35,6 @@
  * boundary between link and stream is not clearly defined.
  */
 
-#include <linux/ktime.h>
-
 #include "link_dpms.h"
 #include "link_hwss.h"
 #include "link_validation.h"
@@ -60,8 +58,6 @@
 #include "clk_mgr.h"
 #include "atomfirmware.h"
 #include "vpg.h"
-
-#include "duality_pm.h"
 
 #define DC_LOGGER \
 	dc_logger
@@ -2056,8 +2052,6 @@ static enum dc_status enable_link_dp(struct dc_state *state,
 	/* Reduce link bandwidth between failed link training attempts. */
 	bool do_fallback = false;
 	int lt_attempts = LINK_TRAINING_ATTEMPTS;
-	ktime_t t = duality_dc_prof_start(), t0 = t;
-	s64 pre_us = 0, pwr_us = 0, clk_us = 0, oui_us = 0, lt_us = 0, fec_us = 0, bl_us = 0;
 
 	// Increase retry count if attempting DP1.x on FIXED_VS link
 	if (((link->chip_caps & AMD_EXT_DISPLAY_PATH_CAPS__EXT_CHIP_MASK) == AMD_EXT_DISPLAY_PATH_CAPS__DP_FIXED_VS_EN) &&
@@ -2092,7 +2086,6 @@ static enum dc_status enable_link_dp(struct dc_state *state,
 		/* disable mst on sink */
 		enable_mst_on_sink(link, false);
 	}
-	pre_us = duality_dc_lap(&t);
 
 	if (pipe_ctx->stream->signal == SIGNAL_TYPE_EDP) {
 		/*in case it is not on*/
@@ -2100,7 +2093,6 @@ static enum dc_status enable_link_dp(struct dc_state *state,
 			link->dc->hwss.edp_power_control(link, true);
 		link->dc->hwss.edp_wait_for_hpd_ready(link, true);
 	}
-	pwr_us = duality_dc_lap(&t);
 
 	if (link_dp_get_encoding_format(link_settings) == DP_128b_132b_ENCODING) {
 		/* TODO - DP2.0 HW: calculate 32 symbol clock for HPO encoder */
@@ -2111,7 +2103,6 @@ static enum dc_status enable_link_dp(struct dc_state *state,
 			state->clk_mgr->funcs->update_clocks(state->clk_mgr,
 					state, false);
 	}
-	clk_us = duality_dc_lap(&t);
 
 	// during mode switch we do DP_SET_POWER off then on, and OUI is lost
 	dpcd_set_source_specific_data(link);
@@ -2130,7 +2121,6 @@ static enum dc_status enable_link_dp(struct dc_state *state,
 
 	if (stream->sink_patches.oled_optimize_display_on)
 		set_default_brightness_aux(link);
-	oui_us = duality_dc_lap(&t);
 
 	if (perform_link_training_with_retries(link_settings,
 					       skip_video_pattern,
@@ -2142,7 +2132,6 @@ static enum dc_status enable_link_dp(struct dc_state *state,
 	} else {
 		status = DC_FAIL_DP_LINK_TRAINING;
 	}
-	lt_us = duality_dc_lap(&t);
 
 	if (link->preferred_training_settings.fec_enable)
 		fec_enable = *link->preferred_training_settings.fec_enable;
@@ -2151,7 +2140,6 @@ static enum dc_status enable_link_dp(struct dc_state *state,
 
 	if (link_dp_get_encoding_format(link_settings) == DP_8b_10b_ENCODING)
 		dp_set_fec_enable(link, &pipe_ctx->link_res, fec_enable);
-	fec_us = duality_dc_lap(&t);
 
 	// during mode set we do DP_SET_POWER off then on, aux writes are lost
 	if (link->dpcd_sink_ext_caps.bits.oled == 1 ||
@@ -2166,16 +2154,7 @@ static enum dc_status enable_link_dp(struct dc_state *state,
 			edp_backlight_enable_aux(link, true);
 		}
 	}
-	bl_us = duality_dc_lap(&t);
 
-	if (t0)
-		pr_info("duality-pm: dc enable_link_dp src=%s link=%u signal=%d rate=%d lanes=%d status=%d oui_sleep_ms=%u pre=%lld edp_pwr_hpd=%lld clocks=%lld oui=%lld train=%lld fec=%lld aux_bl=%lld total=%lld us\n",
-			READ_ONCE(duality_dm_prof_phase), link->link_index,
-			stream->signal, link_settings->link_rate,
-			link_settings->lane_count, status,
-			link->dpcd_sink_ext_caps.raw != 0 ? post_oui_delay : 0,
-			pre_us, pwr_us, clk_us, oui_us, lt_us, fec_us, bl_us,
-			ktime_us_delta(ktime_get(), t0));
 	return status;
 }
 
@@ -2728,8 +2707,6 @@ static enum dc_status link_set_dpms_on_post_enable_link(
 	struct dc_stream_state *stream = pipe_ctx->stream;
 	struct dc_link *link = stream->link;
 	struct hw_sequencer_funcs *hwss = &stream->ctx->dc->hwss;
-	ktime_t t = duality_dc_prof_start(), t0 = t;
-	s64 pre_us = 0, stream_us = 0, pay_us = 0, mux_us = 0, unblank_us = 0, msa_us = 0, feat_us = 0;
 
 	if (stream->timing.flags.DSC && dc_is_hdmi_frl_signal(stream->signal))
 		//TODO: bring HDMI FRL in line with DP
@@ -2756,9 +2733,7 @@ static enum dc_status link_set_dpms_on_post_enable_link(
 					stream->signal);
 	}
 
-	pre_us = duality_dc_lap(&t);
 	hwss->enable_stream(pipe_ctx);
-	stream_us = duality_dc_lap(&t);
 
 	/* Set DPS PPS SDP (AKA "info frames") */
 	if (stream->timing.flags.DSC) {
@@ -2780,7 +2755,6 @@ static enum dc_status link_set_dpms_on_post_enable_link(
 	else if (dc_is_dp_sst_signal(stream->signal) &&
 			dp_is_128b_132b_signal(pipe_ctx))
 		update_sst_payload(pipe_ctx, true);
-	pay_us = duality_dc_lap(&t);
 
 	/* Corruption was observed on systems with display mux when stream gets
 	 * enabled after the mux switch. Having a small delay between link
@@ -2790,43 +2764,31 @@ static enum dc_status link_set_dpms_on_post_enable_link(
 	if (stream->signal == SIGNAL_TYPE_EDP &&
 			link->is_display_mux_present)
 		msleep(20);
-	mux_us = duality_dc_lap(&t);
 
 	hwss->unblank_stream(pipe_ctx,
 		&link->cur_link_settings);
-	unblank_us = duality_dc_lap(&t);
 
 	if (stream->sink_patches.delay_ignore_msa > 0)
 		msleep(stream->sink_patches.delay_ignore_msa);
-	msa_us = duality_dc_lap(&t);
 
 	if (dc_is_dp_signal(stream->signal))
 		enable_stream_features(pipe_ctx);
 	update_psp_stream_config(pipe_ctx, false);
-	feat_us = duality_dc_lap(&t);
 
 	hwss->enable_audio_stream(pipe_ctx);
 
 	if (dc_is_hdmi_signal(stream->signal))
 		set_avmute(pipe_ctx, false);
 
-	if (t0)
-		pr_info("duality-pm: dc post_enable src=%s link=%u signal=%d pre=%lld enable_stream=%lld payload=%lld mux_delay=%lld unblank=%lld msa_delay=%lld features=%lld audio=%lld total=%lld us\n",
-			READ_ONCE(duality_dm_prof_phase), link->link_index,
-			stream->signal, pre_us, stream_us, pay_us, mux_us,
-			unblank_us, msa_us, feat_us, duality_dc_lap(&t),
-			ktime_us_delta(ktime_get(), t0));
 	return DC_DPMS_SUCCESS;
 }
 
-static enum dc_status link_set_dpms_on_steps(
+enum dc_status link_set_dpms_on(
 		struct dc_state *state,
-		struct pipe_ctx *pipe_ctx,
-		s64 step_us[3]
+		struct pipe_ctx *pipe_ctx
 )
 {
 	enum dc_status result = DC_DPMS_SUCCESS;
-	ktime_t t = duality_dc_prof_start();
 
 	typedef enum dc_status (*step)(struct dc_state *, struct pipe_ctx *);
 	const step steps[] = {
@@ -2838,7 +2800,6 @@ static enum dc_status link_set_dpms_on_steps(
 	for (size_t i = 0; i < ARRAY_SIZE(steps); i++) {
 		const enum dc_status step_result = steps[i](state, pipe_ctx);
 
-		step_us[i] = duality_dc_lap(&t);
 		switch (step_result) {
 		case DC_DPMS_SUCCESS:
 			// Enum is ordered from "best" to "worst" results
@@ -2859,24 +2820,5 @@ static enum dc_status link_set_dpms_on_steps(
 		}
 	}
 
-	return result;
-}
-
-enum dc_status link_set_dpms_on(
-		struct dc_state *state,
-		struct pipe_ctx *pipe_ctx
-)
-{
-	ktime_t t0 = duality_dc_prof_start();
-	s64 step_us[3] = {};
-	enum dc_status result = link_set_dpms_on_steps(state, pipe_ctx, step_us);
-
-	if (t0)
-		pr_info("duality-pm: dc dpms_on src=%s link=%u signal=%d result=%d pre_enable=%lld enable_link=%lld post_enable=%lld total=%lld us\n",
-			READ_ONCE(duality_dm_prof_phase),
-			pipe_ctx->stream->link->link_index,
-			pipe_ctx->stream->signal, result, step_us[0],
-			step_us[1], step_us[2],
-			ktime_us_delta(ktime_get(), t0));
 	return result;
 }

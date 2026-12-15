@@ -23,7 +23,6 @@
  *
  */
 #include <linux/delay.h>
-#include <linux/ktime.h>
 
 #include "dm_services.h"
 #include "basics/dc_common.h"
@@ -58,8 +57,6 @@
 #include "link_hwss.h"
 #include "link_service.h"
 #include "dc_state_priv.h"
-
-#include "duality_pm.h"
 
 #define DC_LOGGER \
 	dc_logger
@@ -841,8 +838,6 @@ enum dc_status dcn20_enable_stream_timing(
 	int odm_slice_width;
 	int last_odm_slice_width;
 	struct pipe_ctx *opp_heads[MAX_PIPES];
-	ktime_t t = duality_dc_prof_start(), t0 = t;
-	s64 pll_us = 0, prog_us = 0, blank_us = 0, crtc_us = 0, frame_us = 0;
 
 	if (dc->res_pool->dccg->funcs->set_pixel_rate_div)
 		dc->res_pool->dccg->funcs->set_pixel_rate_div(
@@ -885,7 +880,6 @@ enum dc_status dcn20_enable_stream_timing(
 		BREAK_TO_DEBUGGER();
 		return DC_ERROR_UNEXPECTED;
 	}
-	pll_us = duality_dc_lap(&t);
 
 	if (dc->link_srv->dp_is_128b_132b_signal(pipe_ctx)) {
 		struct dccg *dccg = dc->res_pool->dccg;
@@ -955,20 +949,15 @@ enum dc_status dcn20_enable_stream_timing(
 				resource_is_pipe_type(opp_heads[i], OTG_MASTER));
 	}
 
-	prog_us = duality_dc_lap(&t);
-
 	hws->funcs.blank_pixel_data(dc, pipe_ctx, true);
-	blank_us = duality_dc_lap(&t);
 
 	/* VTG is  within DCHUB command block. DCFCLK is always on */
 	if (false == pipe_ctx->stream_res.tg->funcs->enable_crtc(pipe_ctx->stream_res.tg)) {
 		BREAK_TO_DEBUGGER();
 		return DC_ERROR_UNEXPECTED;
 	}
-	crtc_us = duality_dc_lap(&t);
 
 	udelay(stream->timing.v_total * (stream->timing.h_total * 10000u / stream->timing.pix_clk_100hz));
-	frame_us = duality_dc_lap(&t);
 
 	params.vertical_total_min = stream->adjust.v_total_min;
 	params.vertical_total_max = stream->adjust.v_total_max;
@@ -1000,11 +989,6 @@ enum dc_status dcn20_enable_stream_timing(
 			pipe_ctx->stream_res.tg->funcs->phantom_crtc_post_enable(pipe_ctx->stream_res.tg);
 	}
 
-	if (t0)
-		pr_info("duality-pm: dc otg_enable src=%s tg=%d pll_clk=%lld program_timing=%lld blank=%lld enable_crtc=%lld frame_udelay=%lld total=%lld us\n",
-			READ_ONCE(duality_dm_prof_phase),
-			pipe_ctx->stream_res.tg->inst, pll_us, prog_us, blank_us,
-			crtc_us, frame_us, ktime_us_delta(ktime_get(), t0));
 	return DC_OK;
 }
 
