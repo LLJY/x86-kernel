@@ -13,6 +13,9 @@
 #include <linux/unaligned.h>
 #include <linux/bitfield.h>
 #include <linux/pci.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/suspend.h>
 
 #include "xhci.h"
 #include "xhci-trace.h"
@@ -1202,6 +1205,8 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 	struct xhci_port **ports;
 	struct xhci_port *port;
 	int portnum;
+	bool trace_resume = false;
+	u64 resume_start = 0, resume_ns = 0;
 
 	rhub = xhci_get_rhub(hcd);
 	ports = rhub->ports;
@@ -1555,11 +1560,18 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 
 				set_bit(portnum, &bus_state->resuming_ports);
 				usb_hcd_start_port_resume(&hcd->self, portnum);
+				trace_resume = hcd->speed == HCD_USB2 &&
+					pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+					hcd->self.root_hub->dev.power.is_prepared;
+				if (trace_resume)
+					resume_start = ktime_get_ns();
 				xhci_set_link_state(xhci, port, XDEV_RESUME);
 				spin_unlock_irqrestore(&xhci->lock, flags);
 				msleep(USB_RESUME_TIMEOUT);
 				spin_lock_irqsave(&xhci->lock, flags);
 				xhci_set_link_state(xhci, port, XDEV_U0);
+				if (trace_resume)
+					resume_ns = ktime_get_ns() - resume_start;
 				clear_bit(portnum, &bus_state->resuming_ports);
 				usb_hcd_end_port_resume(&hcd->self, portnum);
 			}
@@ -1602,6 +1614,10 @@ error:
 		retval = -EPIPE;
 	}
 	spin_unlock_irqrestore(&xhci->lock, flags);
+	if (trace_resume)
+		pr_info("duality-pm: usb %d-%d xhci signaling=%llu us err=%d\n",
+			hcd->self.busnum, portnum + 1,
+			div_u64(resume_ns, NSEC_PER_USEC), retval);
 	return retval;
 }
 EXPORT_SYMBOL_GPL(xhci_hub_control);
