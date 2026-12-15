@@ -346,10 +346,6 @@ static void amd_pmc_validate_deepest(struct amd_pmc_dev *pdev)
 
 	if (!table.s0i3_last_entry_status)
 		dev_warn(pdev->dev, "Last suspend didn't reach deepest state\n");
-	else
-		dev_info(pdev->dev, "S0i3: entry %llu us, residency %llu us, exit %llu us\n",
-			 table.timeentering_s0i3_lastcapture, table.timein_s0i3_lastcapture,
-			 table.timeto_resume_to_os_lastcapture);
 	pm_report_hw_sleep_time(table.s0i3_last_entry_status ?
 				table.timein_s0i3_lastcapture : 0);
 }
