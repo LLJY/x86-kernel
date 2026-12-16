@@ -386,7 +386,15 @@ static int suspend_prepare(suspend_state_t state)
 	if (error)
 		goto Restore;
 
-	filesystems_freeze(filesystem_freeze_enabled);
+	/*
+	 * FS_POWER_FREEZE filesystems resync their state on thaw in case
+	 * another OS ran while the system was hibernated. No other OS or
+	 * bootloader runs during suspend, so only freeze here when asked to.
+	 * The thaws below stay unconditional: thawing a filesystem that was
+	 * never frozen is a no-op.
+	 */
+	if (filesystem_freeze_enabled)
+		filesystems_freeze(true);
 	trace_suspend_resume(TPS("freeze_processes"), 0, true);
 	error = suspend_freeze_processes();
 	trace_suspend_resume(TPS("freeze_processes"), 0, false);
