@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <sound/core.h>
 #include <sound/hda_codec.h>
 #include <sound/asoundef.h>
@@ -2996,6 +2997,26 @@ static int hda_codec_pm_suspend(struct device *dev)
 static int hda_codec_pm_resume(struct device *dev)
 {
 	dev->power.power_state = PMSG_RESUME;
+
+#ifdef CONFIG_PM
+	/*
+	 * Reinitialising a codec that was in use at suspend can take most of
+	 * a second (e.g. Realtek headphone depop), and the PM core waits for
+	 * it before thawing tasks. After s2idle, queue an async runtime
+	 * resume instead of running it here. This mirrors
+	 * pm_runtime_force_resume() minus the callback; prepare/cleanup
+	 * take a blocking power reference so streams wait for it.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    dev->power.needs_force_resume) {
+		dev->power.needs_force_resume = false;
+		pm_runtime_set_suspended(dev);
+		pm_runtime_enable(dev);
+		pm_request_resume(dev);
+		return 0;
+	}
+#endif
+
 	return pm_runtime_force_resume(dev);
 }
 
@@ -3208,6 +3229,11 @@ int snd_hda_codec_prepare(struct hda_codec *codec,
 {
 	int ret;
 
+	/*
+	 * Not the _pm variant: that returns without waiting while the
+	 * codec's deferred s2idle resume holds in_pm.
+	 */
+	CLASS(snd_hda_power, pm)(codec);
 	guard(mutex)(&codec->bus->prepare_mutex);
 	if (hinfo->ops.prepare)
 		ret = hinfo->ops.prepare(hinfo, codec, stream, format,
@@ -3232,6 +3258,7 @@ void snd_hda_codec_cleanup(struct hda_codec *codec,
 			   struct hda_pcm_stream *hinfo,
 			   struct snd_pcm_substream *substream)
 {
+	CLASS(snd_hda_power, pm)(codec);
 	guard(mutex)(&codec->bus->prepare_mutex);
 	if (hinfo->ops.cleanup)
 		hinfo->ops.cleanup(hinfo, codec, substream);

@@ -140,6 +140,8 @@ static int azx_pcm_hw_free(struct snd_pcm_substream *substream)
 	struct azx_dev *azx_dev = get_azx_dev(substream);
 	struct hda_pcm_stream *hinfo = to_hda_pcm_stream(substream);
 
+	/* Before the DSP lock: see azx_pcm_prepare() */
+	CLASS(snd_hda_power, pm)(apcm->codec);
 	/* reset BDL address */
 	guard_dsp_lock(azx_dev);
 	if (!dsp_is_locked(azx_dev))
@@ -165,6 +167,11 @@ static int azx_pcm_prepare(struct snd_pcm_substream *substream)
 	unsigned short ctls = spdif ? spdif->ctls : 0;
 
 	trace_azx_pcm_prepare(chip, azx_dev);
+	/*
+	 * Wait for a codec resume deferred past s2idle before taking the
+	 * DSP lock: the codec may reload DSP firmware through this stream.
+	 */
+	CLASS(snd_hda_power, pm)(apcm->codec);
 	guard_dsp_lock(azx_dev);
 	if (dsp_is_locked(azx_dev))
 		return -EBUSY;
